@@ -1,4 +1,4 @@
-# delivery_name: 1_2_edit_core_text_safe_20260903_v2.py
+# delivery_name: Edit_Core_Patch_20261101_b87e42.zip / 1_2_edit_core.py
 # deployment_path: shopify_sync/1_2_edit_core.py
 # Full Edit__Core apply engine: core fields, product status, metafields, SKU/cost/prices, and media.
 # core.cost uses the shop default currency and supports SET/CLEAR; core.cost_currency is intentionally not read or written.
@@ -7,10 +7,15 @@
 from __future__ import annotations
 
 MODULE_PATH = "shopify_sync.1_2_edit_core"
-MODULE_VERSION = "2026-09-03-edit-core-text-safe-input-v2"
+MODULE_VERSION = "2026-11-01-edit-core-money-progress-atomic-v3-b87e42"
 DEFAULT_JOB_NAME = "edit_core"
 
 import base64
+import copy
+import threading
+import unicodedata
+from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
 import datetime as dt
 import html
 import json
@@ -182,6 +187,14 @@ mutation collectionUpdate($input: CollectionInput!) {
       field
       message
     }
+  }
+}
+"""
+
+Q_VARIANT_CONTEXT_CORE = """
+query($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on ProductVariant { id product { id } inventoryItem { id } }
   }
 }
 """
@@ -1166,66 +1179,108 @@ def update_existing_notebook_registry_row(
 
 
 class _RetryableGqlError(RuntimeError):
-    pass
+    def __init__(self, message, retry_after=None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+@contextmanager
+def _request_heartbeat(label: str, interval: float = 15.0):
+    """Keep a blocked HTTP request visible; never print headers or payloads."""
+    stopped = threading.Event()
+    started = time.perf_counter()
+
+    def report():
+        while not stopped.wait(interval):
+            print(f"[Shopify waiting] {label} | request_elapsed="
+                  f"{time.perf_counter() - started:.1f}s | 请求尚未返回", flush=True)
+
+    worker = threading.Thread(target=report, daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stopped.set()
+        worker.join()
+
+
+def _gql_operation_label(query: str) -> str:
+    # Only a schema field name is logged, never variables, IDs, or credentials.
+    match = re.search(r"\{\s*(?:\w+\s*:\s*)?(\w+)", query)
+    return match.group(1) if match else "GraphQL"
+
+
+def _batch_begin(label: str, ids: list[str], size: int):
+    started = time.perf_counter()
+    batches = (len(ids) + size - 1) // size
+    print(f"[{label}] 开始 | unique_ids={len(ids)} | batches={batches} | batch_size={size}", flush=True)
+    return started, batches
+
+
+def _batch_done(label: str, number: int, batches: int, done: int, total: int,
+                started: float, batch_started: float):
+    elapsed = time.perf_counter() - started
+    eta = elapsed / done * (total - done) if done else 0.0
+    print(f"[{label}] batch={number}/{batches} 完成 | ids={done}/{total} | "
+          f"batch_elapsed={time.perf_counter() - batch_started:.1f}s | "
+          f"elapsed={elapsed:.1f}s | eta≈{eta:.0f}s", flush=True)
 
 
 def gql(client: ShopifyClient, query: str, variables: Optional[dict] = None, retries: int = 6) -> dict:
-    """Execute GraphQL with retries only for transient failures.
-
-    Schema/validation errors and normal Shopify userErrors are not retried.
-    Network errors, HTTP 429/5xx, and GraphQL THROTTLED errors are retried.
-    """
+    """Retry transient errors visibly; schema errors fail immediately."""
     payload = {"query": query, "variables": variables or {}}
-    last_err = None
-
-    for i in range(retries):
+    label = _gql_operation_label(query)
+    last_reason = "unknown"
+    attempts = max(1, int(retries))
+    for i in range(attempts):
         try:
-            r = requests.post(
-                client.graph_url,
-                headers=client.headers,
-                json=payload,
-                timeout=client.timeout,
-            )
-
+            with _request_heartbeat(f"operation={label} | attempt={i + 1}/{attempts}"):
+                r = requests.post(client.graph_url, headers=client.headers,
+                                  json=payload, timeout=client.timeout)
             try:
                 data = r.json()
             except Exception:
-                data = {"raw_text": r.text[:1000]}
-
+                data = {}
             if r.status_code == 429 or r.status_code >= 500:
-                raise _RetryableGqlError(f"HTTP {r.status_code}: {data}")
-
+                try:
+                    retry_after = float(r.headers.get("Retry-After", "0"))
+                except (ValueError, TypeError):
+                    retry_after = 0.0
+                raise _RetryableGqlError(f"HTTP {r.status_code}", retry_after)
             if r.status_code >= 400:
-                raise RuntimeError(f"HTTP {r.status_code}: {data}")
-
+                raise RuntimeError(f"Shopify operation={label} | HTTP {r.status_code} | {data.get('errors', 'request rejected')}")
             errors = data.get("errors") or []
             if errors:
-                throttled = any(
-                    _upper_strip((e.get("extensions") or {}).get("code")) == "THROTTLED"
-                    for e in errors
-                    if isinstance(e, dict)
-                )
-                if throttled:
-                    raise _RetryableGqlError(errors)
-                raise RuntimeError(errors)
-
+                codes = {(e.get("extensions") or {}).get("code") for e in errors if isinstance(e, dict)}
+                if "THROTTLED" in codes:
+                    cost = (data.get("extensions") or {}).get("cost") or {}
+                    throttle = cost.get("throttleStatus") or {}
+                    required = float(cost.get("requestedQueryCost") or 0)
+                    available = float(throttle.get("currentlyAvailable") or 0)
+                    restore = float(throttle.get("restoreRate") or 0)
+                    delay = max(0.0, (required - available) / restore) if restore > 0 else 0.0
+                    raise _RetryableGqlError("THROTTLED（Shopify 限流）", delay)
+                raise RuntimeError(f"Shopify operation={label} | {errors}")
             if data.get("data") is None:
-                raise RuntimeError(f"No data returned: {data}")
-
+                raise RuntimeError(f"Shopify operation={label} | response has no data (HTTP {r.status_code})")
             return data["data"]
-
-        except (requests.Timeout, requests.ConnectionError, _RetryableGqlError) as e:
-            last_err = e
-            if i >= retries - 1:
+        except (requests.Timeout, requests.ConnectionError, _RetryableGqlError) as exc:
+            if isinstance(exc, requests.Timeout):
+                last_reason = f"请求超时（timeout={client.timeout}s）"
+            elif isinstance(exc, requests.ConnectionError):
+                last_reason = "网络连接失败（ConnectionError）"
+            else:
+                last_reason = str(exc)
+            if i >= attempts - 1:
+                print(f"[Shopify failed] operation={label} | attempts={attempts} | reason={last_reason}", flush=True)
                 break
-            time.sleep(min(2**i, 12) + random.random())
+            suggested = getattr(exc, "retry_after", None) or 0.0
+            delay = min(60.0, max(min(2 ** i, 12) + random.random(), suggested))
+            print(f"[Shopify retry] operation={label} | attempt={i + 1}/{attempts} | "
+                  f"reason={last_reason} | wait={delay:.1f}s | next_attempt={i + 2}/{attempts}", flush=True)
+            time.sleep(delay)
+    raise RuntimeError(f"GraphQL failed after {attempts} attempts | operation={label} | reason={last_reason}")
 
-    raise RuntimeError(f"GraphQL failed after retries: {last_err}")
-
-
-# =========================================================
-# Sheet locating
-# =========================================================
 
 def get_sheet_url_by_label(
     gc: gspread.Client,
@@ -1805,13 +1860,18 @@ def resolve_variant_by_sku(client: ShopifyClient, sku: str) -> Optional[str]:
 
 def nodes_exist_map(client: ShopifyClient, ids: list[str], chunk_size: int = 80) -> dict[str, bool]:
     out = {}
-    ids = [x for x in ids if isinstance(x, str) and x.strip()]
-    for _, part in _chunk_list(ids, chunk_size):
+    ids = _dedupe_keep_order([x for x in ids if isinstance(x, str) and x.strip()])
+    size = max(1, min(int(chunk_size), 250))
+    started, batches = _batch_begin("owner-existence", ids, size)
+    for number, (offset, part) in enumerate(_chunk_list(ids, size), 1):
+        batch_started = time.perf_counter()
+        print(f"[owner-existence] batch={number}/{batches} 查询中 | ids={offset + 1}..{offset + len(part)}", flush=True)
         data = gql(client, Q_NODES_EXIST, {"ids": part})
         nodes = data.get("nodes") or []
         exist_set = {n["id"] for n in nodes if n and n.get("id")}
         for x in part:
             out[x] = x in exist_set
+        _batch_done("owner-existence", number, batches, offset + len(part), len(ids), started, batch_started)
     return out
 
 
@@ -1861,12 +1921,22 @@ def resolve_owner_ids(client: ShopifyClient, df_parsed: pd.DataFrame) -> pd.Data
 
         return None
 
+    print(f"[owner-resolution] input_rows={len(df_ready)} | direct_id_rows={int(df_ready['owner_id'].notna().sum())} | "
+          f"handle_or_sku_lookups={len(need)}", flush=True)
+    lookup_started = time.perf_counter()
+    lookup_errors = 0
     resolved_map = {}
-    for row in need.itertuples(index=False):
+    for lookup_no, row in enumerate(need.itertuples(index=False), 1):
         try:
             resolved_map[(row.entity_type, row.owner_ref)] = resolve_one(row.entity_type, row.owner_ref)
-        except Exception:
+        except Exception as exc:
+            lookup_errors += 1
+            print(f"[owner-resolution error] lookup={lookup_no}/{len(need)} | entity={row.entity_type} | "
+                  f"reason={type(exc).__name__}: {str(exc)[:250]}", flush=True)
             resolved_map[(row.entity_type, row.owner_ref)] = None
+        if lookup_no == 1 or lookup_no % 25 == 0 or lookup_no == len(need):
+            print(f"[owner-resolution] lookups={lookup_no}/{len(need)} | errors={lookup_errors} | "
+                  f"elapsed={time.perf_counter() - lookup_started:.1f}s", flush=True)
 
     df_ready["owner_id"] = df_ready.apply(
         lambda r: r["owner_id"] if r["owner_id"] else resolved_map.get((r["entity_type"], r["owner_ref"])),
@@ -1889,36 +1959,33 @@ def resolve_owner_ids(client: ShopifyClient, df_parsed: pd.DataFrame) -> pd.Data
 
 
 
-def get_variant_context_map(client: ShopifyClient, variant_ids: list[str], chunk_size: int = 80) -> dict[str, dict[str, str]]:
-    """Resolve parent Product ID and InventoryItem ID for Variant IDs in batches."""
-    out: dict[str, dict[str, str]] = {}
-    ids = [x for x in variant_ids if isinstance(x, str) and x.strip()]
-    for _, part in _chunk_list(ids, chunk_size):
-        data = gql(client, Q_VARIANT_CONTEXT_MAP, {"ids": part})
-        nodes = data.get("nodes") or []
-        for node in nodes:
+def get_variant_context_map(client: ShopifyClient, variant_ids: list[str], chunk_size: int = 80,
+                            include_media: bool = True) -> dict[str, dict[str, str]]:
+    """Core edits use a lightweight query; media edits retain media IDs."""
+    out = {}
+    ids = _dedupe_keep_order([x for x in variant_ids if isinstance(x, str) and x.strip()])
+    # media(first: 50) expands query cost; keep full-media batches small.
+    size = max(1, min(int(chunk_size), 10 if include_media else 80))
+    query = Q_VARIANT_CONTEXT_MAP if include_media else Q_VARIANT_CONTEXT_CORE
+    label = "variant-context-media" if include_media else "variant-context-core"
+    started, batches = _batch_begin(label, ids, size)
+    for number, (offset, part) in enumerate(_chunk_list(ids, size), 1):
+        batch_started = time.perf_counter()
+        print(f"[{label}] batch={number}/{batches} 查询中", flush=True)
+        data = gql(client, query, {"ids": part})
+        for node in data.get("nodes") or []:
             if not node:
                 continue
             vid = _norm_str(node.get("id"))
-            product_id = _norm_str((node.get("product") or {}).get("id"))
-            inventory_item_id = _norm_str((node.get("inventoryItem") or {}).get("id"))
-            media_ids = [
-                _norm_str(x.get("id"))
-                for x in ((node.get("media") or {}).get("nodes") or [])
-                if _norm_str((x or {}).get("id"))
-            ]
             if vid:
                 out[vid] = {
-                    "product_id": product_id,
-                    "inventory_item_id": inventory_item_id,
-                    "media_ids": media_ids,
+                    "product_id": _norm_str((node.get("product") or {}).get("id")),
+                    "inventory_item_id": _norm_str((node.get("inventoryItem") or {}).get("id")),
+                    "media_ids": [_norm_str(x.get("id")) for x in ((node.get("media") or {}).get("nodes") or []) if x and x.get("id")],
                 }
+        _batch_done(label, number, batches, offset + len(part), len(ids), started, batch_started)
     return out
 
-
-# =========================================================
-# Cfg__Fields / metafield typing
-# =========================================================
 
 def load_cfg_fields_map(ws_cfg_fields) -> dict[tuple[str, str], str]:
     rows = ws_cfg_fields.get_all_records()
@@ -2148,16 +2215,40 @@ def value_for_metafield(mf_type: str, desired: str, action: str) -> str:
 # =========================================================
 
 def parse_decimal_str(value: str, field_key: str) -> str:
-    s = _norm_str(value)
-    if s == "":
+    """Normalize US money formatting only for monetary core fields.
+
+    Do not strip arbitrary nonnumeric characters, convert currencies, or alter
+    the sheet-wide text contract (IDs and reference lists must remain intact).
+    """
+    s = unicodedata.normalize("NFKC", _norm_str(value)).strip()
+    if not s:
         raise ValueError(f"{field_key} requires a numeric value")
+    money = field_key in {"core.cost", "core.price", "core.compare_at_price"}
+    if money:
+        # One currency marker, at either edge; no implicit FX conversion.
+        marker = r"(?:US\$|USD|\$)"
+        if re.match(r"^" + marker, s, flags=re.I):
+            s = re.sub(r"^" + marker + r"\s*", "", s, count=1, flags=re.I).strip()
+        elif re.search(marker + r"$", s, flags=re.I):
+            s = re.sub(r"\s*" + marker + r"$", "", s, count=1, flags=re.I).strip()
+    if "," in s:
+        if not re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?", s):
+            raise ValueError(f"{field_key} has invalid thousands grouping or decimal format: {value}")
+        s = s.replace(",", "")
+    if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", s, flags=re.ASCII):
+        raise ValueError(f"{field_key} must be numeric (US decimal format), got: {value}")
     try:
-        n = float(s)
-    except Exception:
-        raise ValueError(f"{field_key} must be numeric, got: {s}")
-    if n < 0:
-        raise ValueError(f"{field_key} must be >= 0, got: {s}")
-    return str(n)
+        n = Decimal(s)
+    except InvalidOperation:
+        raise ValueError(f"{field_key} must be numeric, got: {value}") from None
+    if not n.is_finite() or n < 0:
+        raise ValueError(f"{field_key} must be finite and >= 0, got: {value}")
+    if abs(n.as_tuple().exponent) > 1000 or (n and abs(n.adjusted()) > 308):
+        raise ValueError(f"{field_key} numeric magnitude is unsupported: {value}")
+    result = format(n, "f")
+    if "." in result:
+        result = result.rstrip("0").rstrip(".")
+    return "0" if n == 0 else result
 
 
 def normalize_weight_unit(value: str) -> str:
@@ -2311,6 +2402,8 @@ def build_core_plan(df_ready: pd.DataFrame, client: ShopifyClient) -> dict[str, 
     variant_updates = {}
     preview_rows = []
     invalid_rows = []
+    money_normalized = 0
+    money_examples = []
 
     def get_product_bucket(owner_id: str):
         if owner_id not in product_updates:
@@ -2376,6 +2469,10 @@ def build_core_plan(df_ready: pd.DataFrame, client: ShopifyClient) -> dict[str, 
         owner_id = getattr(r, "owner_id", "")
         entity_type = getattr(r, "entity_type", "")
         sheet_row = getattr(r, "sheet_row", None)
+        update_map = {"PRODUCT": product_updates, "COLLECTION": collection_updates,
+                      "VARIANT": variant_updates}.get(entity_type)
+        prior_present = update_map is not None and owner_id in update_map
+        prior_bucket = copy.deepcopy(update_map[owner_id]) if prior_present else None
 
         try:
             if fk == "core.title":
@@ -2702,7 +2799,19 @@ def build_core_plan(df_ready: pd.DataFrame, client: ShopifyClient) -> dict[str, 
                     "value_preview": "" if bucket["weight_unit"] is None else bucket["weight_unit"],
                 })
 
+            if fk in {"core.cost", "core.price", "core.compare_at_price"} and action == "SET":
+                # Count formatting cleanup separately from ordinary decimal trimming.
+                if re.search(r"[$,]|USD", unicodedata.normalize("NFKC", desired), re.I):
+                    money_normalized += 1
+                    if len(money_examples) < 5:
+                        money_examples.append((sheet_row, fk, desired, parse_decimal_str(desired, fk)))
+
         except Exception as e:
+            if update_map is not None:
+                if prior_present:
+                    update_map[owner_id] = prior_bucket
+                else:
+                    update_map.pop(owner_id, None)
             invalid_rows.append({
                 "sheet_row": sheet_row,
                 "entity_type": entity_type,
@@ -2785,7 +2894,14 @@ def build_core_plan(df_ready: pd.DataFrame, client: ShopifyClient) -> dict[str, 
     inventory_item_meta_rows = []
 
     variant_owner_ids = list(variant_updates.keys())
-    variant_context_map = get_variant_context_map(client, variant_owner_ids, chunk_size=80)
+    print(f"[plan core values] checked_rows={len(df_core)} | money_format_cleaned={money_normalized} | "
+          f"invalid_rows={len(invalid_rows)} | valid_variant_owners={len(variant_owner_ids)}", flush=True)
+    for sheet_row, field, raw, cleaned in money_examples:
+        print(f"[money normalized] row={sheet_row} | field={field} | {raw!r} -> {cleaned}", flush=True)
+    for record in invalid_rows[:5]:
+        print(f"[invalid core row] row={record['sheet_row']} | field={record['field_key']} | "
+              f"已排除此行，不生成写入 | {record['message'][:350]}", flush=True)
+    variant_context_map = get_variant_context_map(client, variant_owner_ids, chunk_size=80, include_media=False)
 
     for owner_id, bucket in variant_updates.items():
         context = variant_context_map.get(owner_id) or {}
@@ -4955,9 +5071,12 @@ def run(
         flush=True,
     )
 
+    print("[prepare config] 正在读取 Cfg__Fields ...", flush=True)
     cfg_type_map = load_cfg_fields_map(ws_cfg_fields)
+    print(f"[prepare config] 已读取 | typed_fields={len(cfg_type_map)}", flush=True)
 
     print("[prepare 5/5] building apply plans ...", flush=True)
+    print("[plan metafields] 校验字段类型并生成计划 ...", flush=True)
     meta_plan = build_metafield_plan(
         df_ready=df_ready,
         cfg_type_map=cfg_type_map,
@@ -4965,14 +5084,21 @@ def run(
         type_override_by_field_key=type_override_by_field_key,
     )
 
+    print(f"[plan metafields] 完成 | set={len(meta_plan['set_inputs'])} | invalid={len(meta_plan['invalid_rows'])}", flush=True)
+    print("[plan core] 校验数值并查询 Variant 所属 Product / InventoryItem ...", flush=True)
     core_plan = build_core_plan(df_ready, shopify)
+    print(f"[plan core] 完成 | inventory_items={len(core_plan['inventory_item_inputs'])} | "
+          f"variants={len(core_plan['variant_inputs'])} | invalid={len(core_plan['invalid_rows'])}", flush=True)
+    print("[plan media] 生成图片计划 ...", flush=True)
     media_plan = build_media_plan(df_ready, shopify)
+    print(f"[plan media] 完成 | invalid={len(media_plan['invalid_rows'])}", flush=True)
     print(
         f"[prepare 5/5] plans built | metafield={len(meta_plan['set_inputs'])} | "
         f"product_core={len(core_plan['product_inputs'])} | "
         f"collection_core={len(core_plan['collection_inputs'])} | "
         f"page_seo={len(core_plan['page_seo_inputs'])} | "
         f"variant_core={len(core_plan['variant_inputs'])} | "
+        f"inventory_items={len(core_plan['inventory_item_inputs'])} | "
         f"media={len(media_plan['product_rows']) + len(media_plan['variant_rows'])} | "
         f"elapsed={time.perf_counter() - phase_started_at:.1f}s",
         flush=True,
@@ -5074,6 +5200,19 @@ def run(
                 "This is expected when multiple core fields for the same owner are merged into one Shopify update."
             ),
         })
+
+    print(f"[prepare summary] input_rows={rows_loaded} | pending={rows_pending} | "
+          f"planned_rows={rows_planned_rows} | write_operations={rows_planned_ops} | "
+          f"skipped={rows_skipped} | dry_run={dry_run} | confirmed={confirmed}", flush=True)
+    for label, records in (("unrecognized", bad_detail_rows), ("owner", unresolvable_detail_rows),
+                           ("invalid", invalid_detail_rows)):
+        if records:
+            print(f"[prepare {label}] count={len(records)} | 以下为前 5 条；返回 warnings 和运行日志按现有上限保留示例", flush=True)
+            for record in records[:5]:
+                print(f"  row={record.get('sheet_row', '?')} | field={record.get('field_key', '')} | "
+                      f"reason={record.get('error_reason', '')} | {str(record.get('message', ''))[:350]}", flush=True)
+    print("[prepare next] " + ("仅预览，不写 Shopify" if not confirmed or dry_run else
+          "开始写入有效计划；无效行已排除，不会作为 CLEAR 执行"), flush=True)
 
     if not confirmed:
         logger.log_row(
@@ -5262,9 +5401,9 @@ def run(
     )
 
     final_status = "SUCCESS"
-    if apply_fail_count > 0 and rows_written > 0:
+    if (apply_fail_count > 0 or rows_skipped > 0) and rows_written > 0:
         final_status = "PARTIAL_SUCCESS"
-    elif apply_fail_count > 0 and rows_written == 0:
+    elif (apply_fail_count > 0 or rows_skipped > 0) and rows_written == 0:
         final_status = "ERROR"
 
     logger.log_row(
@@ -5295,7 +5434,10 @@ def run(
         rows_written=rows_written,
         rows_skipped=rows_skipped,
         detail_rows=(
-            metafield_apply["detail_fail_rows"]
+            bad_detail_rows
+            + unresolvable_detail_rows
+            + invalid_detail_rows
+            + metafield_apply["detail_fail_rows"]
             + product_apply["detail_fail_rows"]
             + collection_apply["detail_fail_rows"]
             + page_seo_apply["detail_fail_rows"]

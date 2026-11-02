@@ -17,7 +17,12 @@ Execution contract
    periodically in batches.
 7. DRY_RUN performs no Shopify writes.
 8. Live writes require ``dry_run=False`` and ``confirmed=True``.
-9. Images/media are intentionally out of scope.
+9. Optional images are created using productSet.files and variants.file.
+10. Poll image processing and verify Variant-media associations by option values.
+11. Image failures after creation are PARTIAL_FAILURE and retain Product GIDs.
+12. Existing Handles remain skipped, including image-only retries.
+13. Create with core.template_suffix and verify the returned templateSuffix
+    in the same productSet response; no separate template query is required.
 
 SKU, Barcode, Product Key, Variant Key, numeric IDs, Title, and every other
 field are excluded from duplicate lookup. Shopify Admin GraphQL is used only
@@ -54,10 +59,10 @@ from zoneinfo import ZoneInfo
 gp = importlib.import_module("shopify_create.7_1_1_generic_product_prepare")
 
 
-MODULE_VERSION = "2026-08-02-runtime-boundary-v1"
+MODULE_VERSION = "2026-10-29-theme-template-v1"
 MODULE_PATH = "shopify_create.7_1_2_generic_product_apply"
 DEFAULT_JOB_NAME = "generic_product_apply"
-EXPECTED_PREPARE_MODULE_VERSION = "2026-08-02-runtime-boundary-v1"
+EXPECTED_PREPARE_MODULE_VERSION = "2026-10-29-theme-template-v1"
 PREPARE_MODULE_PATH = "shopify_create.7_1_1_generic_product_prepare"
 
 LEGACY_RESULT_HEADERS = [
@@ -96,7 +101,7 @@ LEGACY_RESULT_HEADERS = [
     "storefront_url",
 ]
 
-RESULT_HEADERS = LEGACY_RESULT_HEADERS + [
+PRE_IMAGE_RESULT_HEADERS = LEGACY_RESULT_HEADERS + [
     "category_id",
     "template_suffix",
     "publish_all_channels",
@@ -104,6 +109,53 @@ RESULT_HEADERS = LEGACY_RESULT_HEADERS + [
     "publications_published",
     "publication_ids",
 ]
+
+IMAGE_RESULT_HEADERS = [
+    "product_created", "product_images_urls", "product_images_planned",
+    "product_images_ready", "product_images_failed", "product_images_pending",
+    "product_images_status", "image_order_status", "variant_image_url",
+    "variant_image_status", "variant_image_media_gid", "images_error_details",
+]
+PRE_TEMPLATE_RESULT_HEADERS = PRE_IMAGE_RESULT_HEADERS + IMAGE_RESULT_HEADERS
+TEMPLATE_RESULT_HEADERS = [
+    "template_suffix_actual", "template_apply_status", "template_error_details",
+]
+RESULT_HEADERS = PRE_TEMPLATE_RESULT_HEADERS + TEMPLATE_RESULT_HEADERS
+
+Q_PRODUCT_IMAGES = """
+query GenericCreateImageStatus($id: ID!, $imageCount: Int!, $variantCount: Int!) {
+  product(id: $id) {
+    id
+    media(first: $imageCount) {
+      nodes { id alt status mediaContentType mediaErrors { code message } }
+      pageInfo { hasNextPage }
+    }
+    variants(first: $variantCount) {
+      nodes {
+        id
+        selectedOptions { name value }
+        media(first: 2) { nodes { id } pageInfo { hasNextPage } }
+      }
+      pageInfo { hasNextPage }
+    }
+  }
+}
+"""
+
+M_REORDER_IMAGES = """
+mutation GenericCreateReorderImages($id: ID!, $moves: [MoveInput!]!) {
+  productReorderMedia(id: $id, moves: $moves) {
+    job { id }
+    mediaUserErrors { field message }
+  }
+}
+"""
+
+Q_IMAGE_ORDER_JOB = """
+query GenericCreateImageOrderJob($id: ID!) {
+  job(id: $id) { id done }
+}
+"""
 
 Q_PUBLICATIONS_PAGE = """
 query PublicationsPage($first: Int!, $after: String) {
@@ -153,6 +205,7 @@ mutation GenericCreateProduct(
       handle
       title
       status
+      templateSuffix
       options(first: 3) {
         name
         position
@@ -360,6 +413,11 @@ def _project_secret_name_for_runtime(
             return f"{resolved_project_code}{suffix}"
 
     return logical_name
+
+
+def _read_google_worksheet_values(book, tab_name: str):
+    worksheet = gp._require_worksheet(book, tab_name)
+    return gp._sheets_retry(f"read {tab_name}", worksheet.get_all_values)
 
 
 def _safe_list(values: Optional[Iterable[Any]]) -> List[str]:
@@ -1248,6 +1306,20 @@ def _build_product_set_input(
         if not gp._safe_str(product_input.get(key)):
             product_input.pop(key, None)
 
+    images = gp._image_plan(rows)
+    if images["urls"]:
+        # Unique, human-readable alt text also provides deterministic identity
+        # for post-write order and Variant association verification.
+        title = gp._safe_str(product_input.get("title"))[:400] or "Product"
+        files_by_url = {
+            url: {"originalSource": url, "contentType": "IMAGE", "alt": f"{title} - Image {index}"}
+            for index, url in enumerate(images["urls"], 1)
+        }
+        product_input["files"] = list(files_by_url.values())
+        for variant, url in zip(product_input["variants"], images["variant_urls"]):
+            if url:
+                variant["file"] = dict(files_by_url[url])
+
     return product_input
 
 
@@ -1663,18 +1735,21 @@ def _ensure_result_header(
     ]
     current_legacy = current_full[: len(LEGACY_RESULT_HEADERS)]
 
-    if current_full == RESULT_HEADERS:
+    if current_full == RESULT_HEADERS and not any(gp._safe_str(cell) for cell in values[0][len(RESULT_HEADERS):]):
         return worksheet
 
     # Safe schema migration: preserve existing Result rows and append
-    # the new Category / Template / Publication evidence columns.
-    trailing = current_full[len(LEGACY_RESULT_HEADERS):]
-    if (
-        current_legacy == LEGACY_RESULT_HEADERS
-        and not any(trailing)
+    # the new evidence columns, including migration from the image-v3 schema.
+    for supported_header in (
+        LEGACY_RESULT_HEADERS, PRE_IMAGE_RESULT_HEADERS,
+        PRE_TEMPLATE_RESULT_HEADERS,
     ):
-        _write_result_header(worksheet)
-        return worksheet
+        trailing = values[0][len(supported_header):]
+        if (current_full[:len(supported_header)] == supported_header
+                and not any(gp._safe_str(cell) for cell in trailing)
+                and not any(gp._safe_str(cell) for row in values[1:] for cell in row[len(supported_header):])):
+            _write_result_header(worksheet)
+            return worksheet
 
     raise ValueError(
         f"Result header mismatch in {tab_name}. "
@@ -2020,6 +2095,194 @@ def _verify_inventory_delivery_fields(
         )
 
 
+
+def _initial_image_result(product_input: Mapping[str, Any]) -> Dict[str, Any]:
+    files = list(product_input.get("files", []))
+    variants = list(product_input.get("variants", []))
+    return {
+        "status": "NOT_ATTEMPTED" if files else "NOT_REQUESTED",
+        "planned": len(files), "ready": 0, "failed": 0, "pending": 0,
+        "order_status": "NOT_ATTEMPTED" if files else "NOT_REQUESTED",
+        "errors": [], "verification_requests": 0, "reorder_operations": 0,
+        "variants": [
+            {"url": (v.get("file") or {}).get("originalSource", ""),
+             "status": "NOT_ATTEMPTED" if v.get("file") else "NOT_REQUESTED",
+             "media_gid": ""}
+            for v in variants
+        ],
+    }
+
+
+def _verify_product_images(
+    *, client: ShopifyClient, product_gid: str,
+    rows: Sequence[Mapping[str, str]], product_input: Mapping[str, Any],
+    timeout_seconds: float = 120.0, poll_seconds: float = 3.0,
+) -> Dict[str, Any]:
+    """Verify asynchronous media without re-running the create mutation.
+
+    A deadline is per Product. Exhausting it records PENDING, never SUCCESS.
+    Native productSet handles Variant binding; returned IDs are checked using
+    the existing option-value matcher, independently of SKU and response order.
+    """
+    result = _initial_image_result(product_input)
+    files = list(product_input.get("files", []))
+    if not files:
+        return result
+    deadline = time.monotonic() + timeout_seconds
+    expected_alts = [f["alt"] for f in files]
+    url_by_alt = {f["alt"]: f["originalSource"] for f in files}
+    reorder_job = ""
+    reorder_submitted = False
+
+    def gql(query, variables, operation):
+        result["verification_requests"] += 1
+        return client.gql(query, variables, operation_name=operation)
+
+    try:
+        while True:
+            product = gql(Q_PRODUCT_IMAGES, {
+                "id": product_gid, "imageCount": len(files),
+                "variantCount": len(rows),
+            }, "verify_product_images").get("product")
+            if not product:
+                raise RuntimeError("Created Product was not returned during image verification.")
+            media = product.get("media") or {}
+            variants = product.get("variants") or {}
+            if media.get("pageInfo", {}).get("hasNextPage") or variants.get("pageInfo", {}).get("hasNextPage"):
+                raise RuntimeError("Image/Variant verification response is truncated.")
+            nodes = media.get("nodes", [])
+            by_alt: Dict[str, List[Mapping[str, Any]]] = {}
+            for node in nodes:
+                by_alt.setdefault(gp._safe_str(node.get("alt")), []).append(node)
+            errors = []
+            result["ready"] = result["failed"] = 0
+            result["pending"] = len(files)
+            ids_by_url = {}
+            desired_ids = []
+            for alt in expected_alts:
+                candidates = by_alt.get(alt, [])
+                if not candidates:
+                    continue
+                if len(candidates) != 1 or not candidates[0].get("id"):
+                    errors.append({"code": "IMAGE_IDENTITY_MISMATCH", "image_number": expected_alts.index(alt) + 1})
+                    continue
+                node = candidates[0]
+                media_id = node["id"]
+                ids_by_url[url_by_alt[alt]] = media_id
+                desired_ids.append(media_id)
+                state = gp._safe_str(node.get("status"))
+                if state == "FAILED" or node.get("mediaErrors") or node.get("mediaContentType") != "IMAGE":
+                    result["failed"] += 1
+                    errors.append({"code": "IMAGE_PROCESSING_FAILED", "media_gid": media_id,
+                                   "details": node.get("mediaErrors", [])})
+                elif state == "READY":
+                    result["ready"] += 1
+            result["pending"] = len(files) - result["ready"] - result["failed"]
+
+            matched = _match_returned_variants_by_options(
+                source_rows=rows, product_input=product_input,
+                returned_variants=variants.get("nodes", []),
+            )
+            bindings_pending = False
+            for item, variant in zip(result["variants"], matched):
+                if not item["url"]:
+                    continue
+                item["variant_gid"] = gp._safe_str(variant.get("id"))
+                expected_id = ids_by_url.get(item["url"])
+                actual = variant.get("media") or {}
+                actual_ids = [n.get("id") for n in actual.get("nodes", [])]
+                item["media_gid"] = expected_id or ""
+                if expected_id and actual_ids == [expected_id] and not actual.get("pageInfo", {}).get("hasNextPage"):
+                    target = next(n for n in nodes if n["id"] == expected_id)
+                    item["status"] = "SUCCESS" if target.get("status") == "READY" and not target.get("mediaErrors") else ("FAILED" if target.get("status") == "FAILED" or target.get("mediaErrors") else "PENDING")
+                elif expected_id and actual_ids:
+                    item["status"] = "FAILED"
+                    errors.append({"code": "VARIANT_IMAGE_MISMATCH", "variant_gid": variant.get("id"),
+                                   "expected_media_gid": expected_id, "actual_media_gids": actual_ids})
+                else:
+                    item["status"] = "PENDING"
+                bindings_pending = bindings_pending or item["status"] == "PENDING"
+
+            current_ids = [n.get("id") for n in nodes]
+            order_ok = len(desired_ids) == len(files) and current_ids == desired_ids
+            result["order_status"] = "SUCCESS" if order_ok else "PENDING"
+            if not order_ok and len(desired_ids) == len(files) and not errors:
+                if not reorder_submitted:
+                    payload = gql(M_REORDER_IMAGES, {"id": product_gid, "moves": [
+                        {"id": media_id, "newPosition": str(i)} for i, media_id in enumerate(desired_ids)
+                    ]}, "reorder_product_images").get("productReorderMedia") or {}
+                    result["reorder_operations"] += 1
+                    reorder_submitted = True
+                    if payload.get("mediaUserErrors"):
+                        errors.append({"code": "IMAGE_ORDER_FAILED", "details": payload["mediaUserErrors"]})
+                    reorder_job = gp._safe_str((payload.get("job") or {}).get("id"))
+                    if not reorder_job and not errors:
+                        errors.append({"code": "IMAGE_ORDER_JOB_MISSING"})
+                elif reorder_job:
+                    job = gql(Q_IMAGE_ORDER_JOB, {"id": reorder_job}, "verify_image_order_job").get("job")
+                    if job and job.get("done"):
+                        # Re-read on the next poll to verify actual gallery order.
+                        reorder_job = ""
+
+            result["errors"] = errors
+            if errors:
+                result["status"] = "FAILED"
+                if not order_ok:
+                    result["order_status"] = "FAILED"
+                return result
+            if result["ready"] == len(files) and not bindings_pending and order_ok:
+                result["status"] = "SUCCESS"
+                return result
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                result["status"] = "PENDING"
+                result["errors"] = [{"code": "IMAGE_VERIFICATION_TIMEOUT", "message": "Product exists. Check recorded Product/Media GIDs before any retry; do not recreate it."}]
+                return result
+            if getattr(client, "print_progress", False):
+                print(f"[Images] product_gid={product_gid} | ready={result['ready']}/{len(files)} | pending={result['pending']} | order={result['order_status']} | remaining={remaining:.0f}s", flush=True)
+            time.sleep(min(poll_seconds, remaining))
+    except Exception as exc:
+        result["status"] = "VERIFY_FAILED"
+        result["errors"].append({"code": "IMAGE_VERIFICATION_ERROR", "message": str(exc)})
+        for item in result["variants"]:
+            if item["status"] == "NOT_ATTEMPTED":
+                item["status"] = "UNVERIFIED"
+        return result
+
+
+def _template_application_result(
+    *,
+    product_input: Mapping[str, Any],
+    product_response: Optional[Mapping[str, Any]],
+    dry_run: bool,
+    skipped: bool = False,
+) -> Dict[str, str]:
+    """Verify assigned template using create readback, without another API call.
+
+    An omitted templateSuffix on a newly created product means default.
+    A returned explicit null/empty value matches default; an absent response
+    field is unverified. Never normalize the returned suffix to hide a mismatch.
+    """
+    expected = gp._safe_str(product_input.get("templateSuffix"))
+    result = {"expected": expected, "actual": "", "status": "NOT_ATTEMPTED", "error": ""}
+    if skipped:
+        result["status"] = "SKIPPED_HANDLE_EXISTS"
+    elif dry_run:
+        result["status"] = "PLANNED"
+    elif (product_response or {}).get("id"):
+        if "templateSuffix" not in product_response:
+            result["status"] = "UNVERIFIED"
+            result["error"] = "Shopify create response did not return templateSuffix."
+        else:
+            result["actual"] = gp._safe_str(product_response.get("templateSuffix"))
+            result["status"] = "SUCCESS" if result["actual"] == expected else "MISMATCH"
+            if result["status"] == "MISMATCH":
+                result["error"] = (
+                    f"Template suffix expected={expected!r}; actual={result['actual']!r}."
+                )
+    return result
+
+
 def _result_rows_for_product(
     *,
     run_id: str,
@@ -2040,6 +2303,8 @@ def _result_rows_for_product(
     api_operations_succeeded: int,
     api_operations_failed: int,
     publication_result: Optional[Mapping[str, Any]] = None,
+    image_result: Optional[Mapping[str, Any]] = None,
+    template_result: Optional[Mapping[str, Any]] = None,
 ) -> List[List[Any]]:
     product_response = product_response or {}
     product_gid = gp._safe_str(
@@ -2062,13 +2327,16 @@ def _result_rows_for_product(
     )
     matched_returned_variants: List[Mapping[str, Any]] = []
     if product_response and status != "SKIPPED_HANDLE_EXISTS":
-        matched_returned_variants = (
-            _match_returned_variants_by_options(
-                source_rows=source_rows,
-                product_input=product_input,
+        try:
+            matched_returned_variants = _match_returned_variants_by_options(
+                source_rows=source_rows, product_input=product_input,
                 returned_variants=returned_variants,
             )
-        )
+        except RuntimeError:
+            if status not in {"PARTIAL_FAILURE", "FAILED"}:
+                raise
+            # Do not guess which returned Variant belongs to which input row.
+            matched_returned_variants = []
 
     admin_url = ""
     storefront_url = ""
@@ -2110,6 +2378,11 @@ def _result_rows_for_product(
             else ""
         )
     )
+    image_result = dict(image_result or _initial_image_result(product_input))
+    template_result = dict(template_result or _template_application_result(
+        product_input=product_input, product_response=product_response,
+        dry_run=dry_run, skipped=status == "SKIPPED_HANDLE_EXISTS",
+    ))
     result_rows: List[List[Any]] = []
 
     for index, source in enumerate(source_rows):
@@ -2203,6 +2476,19 @@ def _result_rows_for_product(
                 publication_result.get("planned_count", 0),
                 publication_result.get("published_count", 0),
                 ";".join(publication_ids),
+                "TRUE" if product_gid and status != "SKIPPED_HANDLE_EXISTS" else "FALSE",
+                json.dumps([f.get("originalSource", "") for f in product_input.get("files", [])], ensure_ascii=False),
+                image_result.get("planned", 0), image_result.get("ready", 0),
+                image_result.get("failed", 0), image_result.get("pending", 0),
+                image_result.get("status", "NOT_REQUESTED"),
+                image_result.get("order_status", "NOT_REQUESTED"),
+                (image_result.get("variants", [])[index] if index < len(image_result.get("variants", [])) else {}).get("url", ""),
+                (image_result.get("variants", [])[index] if index < len(image_result.get("variants", [])) else {}).get("status", "NOT_REQUESTED"),
+                (image_result.get("variants", [])[index] if index < len(image_result.get("variants", [])) else {}).get("media_gid", ""),
+                json.dumps(image_result.get("errors", []), ensure_ascii=False),
+                template_result.get("actual", ""),
+                template_result.get("status", "NOT_ATTEMPTED"),
+                template_result.get("error", ""),
             ]
         )
     return result_rows
@@ -2273,6 +2559,8 @@ def _execute_product_task(
     storefront_product_base_url: str,
     tab_product_handle: str,
     product_handle_header: str,
+    image_poll_timeout_seconds: float = 120.0,
+    image_poll_interval_seconds: float = 3.0,
 ) -> Dict[str, Any]:
     """Execute one Product without writing Google Sheets."""
     product_response: Optional[Dict[str, Any]] = (
@@ -2297,10 +2585,12 @@ def _execute_product_task(
     variants_succeeded = 0
     variants_failed = 0
     variants_skipped_handle_exists = 0
+    image_result = _initial_image_result(product_input)
 
     try:
         if duplicate_match:
             status = "SKIPPED_HANDLE_EXISTS"
+            image_result["status"] = image_result["order_status"] = "SKIPPED_HANDLE_EXISTS"
             products_skipped_handle_exists = 1
             variants_skipped_handle_exists = len(rows)
             publication_result = {
@@ -2318,6 +2608,11 @@ def _execute_product_task(
             )
         elif dry_run:
             status = "PLANNED"
+            if image_result["planned"]:
+                image_result["status"] = image_result["order_status"] = "PLANNED"
+                for item in image_result["variants"]:
+                    if item["url"]:
+                        item["status"] = "PLANNED"
             message = (
                 "DRY_RUN: Shopify productSet was not called. "
                 + (
@@ -2341,6 +2636,9 @@ def _execute_product_task(
                 operation_name="productSet_create",
             )
             payload = data.get("productSet") or {}
+            raw_product = payload.get("product")
+            if raw_product:
+                product_response = dict(raw_product)
             user_errors = payload.get("userErrors") or []
             if user_errors:
                 raise RuntimeError(
@@ -2361,6 +2659,12 @@ def _execute_product_task(
             )
             succeeded_ops = 1
             variants_succeeded = len(rows)
+            image_result = _verify_product_images(
+                client=client, product_gid=gp._safe_str(product_response.get("id")),
+                rows=rows, product_input=product_input,
+                timeout_seconds=image_poll_timeout_seconds,
+                poll_seconds=image_poll_interval_seconds,
+            )
             if publish_this_product:
                 publication_result = _publish_product_to_all_publications(
                     client=client,
@@ -2405,12 +2709,52 @@ def _execute_product_task(
                     "productSet; channel publication disabled."
                 )
     except Exception as exc:
-        status = "FAILED"
-        message = str(exc)
+        created = bool((product_response or {}).get("id")) and not duplicate_match
+        status = "PARTIAL_FAILURE" if created else "FAILED"
+        message = ("Product exists; do not recreate. " if created else "") + str(exc)
         error_reason = type(exc).__name__
-        failed_ops = 1
+        failed_ops += 1
         products_failed = 1
-        variants_failed = len(rows)
+        products_succeeded = 0
+        if not created:
+            variants_failed = len(rows)
+        elif image_result["planned"] and image_result["status"] == "NOT_ATTEMPTED":
+            image_result["status"] = "VERIFY_FAILED"
+            image_result["pending"] = image_result["planned"]
+            image_result["errors"].append({"code": "CREATE_RETURNED_ERRORS", "message": str(exc)})
+            for item in image_result["variants"]:
+                if item["url"]:
+                    item["status"] = "UNVERIFIED"
+
+    template_result = _template_application_result(
+        product_input=product_input, product_response=product_response,
+        dry_run=dry_run, skipped=bool(duplicate_match),
+    )
+    if template_result["status"] in {"MISMATCH", "UNVERIFIED"}:
+        status = "PARTIAL_FAILURE"
+        products_succeeded = 0
+        products_failed = 1
+        message += " " + template_result["error"] + " Product exists; do not recreate it."
+        error_reason = ";".join(filter(None, [
+            error_reason, "TEMPLATE_" + template_result["status"],
+        ]))
+    elif template_result["status"] in {"SUCCESS", "PLANNED"}:
+        message += (
+            f" Template={template_result['expected'] or '(default)'}; "
+            f"template_apply_status={template_result['status']}."
+        )
+
+    if not duplicate_match and not dry_run and image_result["status"] not in {"SUCCESS", "NOT_REQUESTED", "NOT_ATTEMPTED"}:
+        if (product_response or {}).get("id"):
+            status = "PARTIAL_FAILURE"
+            products_succeeded = 0
+            products_failed = 1
+            message += (f" Images={image_result['status']}; ready={image_result['ready']}/{image_result['planned']}; "
+                        "see images_error_details. Product exists; do not recreate it.")
+            error_reason = ";".join(filter(None, [error_reason, "IMAGE_" + image_result["status"]]))
+
+    if dry_run and not duplicate_match and image_result["planned"]:
+        message += f" Images planned={image_result['planned']}; Variant image associations={sum(bool(v['url']) for v in image_result['variants'])}."
 
     result_rows = _result_rows_for_product(
         run_id=run_id,
@@ -2433,6 +2777,8 @@ def _execute_product_task(
         api_operations_succeeded=succeeded_ops,
         api_operations_failed=failed_ops,
         publication_result=publication_result,
+        image_result=image_result,
+        template_result=template_result,
     )
     product_result = {
         "product_key": gp._safe_str(rows[0].get("sys.product_key")),
@@ -2442,10 +2788,15 @@ def _execute_product_task(
         "handle": gp._safe_str((product_response or {}).get("handle"))
         or gp._safe_str(product_input.get("handle")),
         "variants": len(rows),
+        "product_created": bool((product_response or {}).get("id")) and not duplicate_match,
+        "images": image_result,
         "category_id": gp._safe_str(product_input.get("category")),
         "template_suffix": gp._safe_str(
             product_input.get("templateSuffix")
         ),
+        "template_suffix_actual": template_result["actual"],
+        "template_apply_status": template_result["status"],
+        "template_error_details": template_result["error"],
         "publish_all_channels": publish_this_product,
         "publications_planned": publication_result.get("planned_count", 0),
         "publications_published": publication_result.get(
@@ -2505,6 +2856,8 @@ def run(
     result_flush_min_interval_seconds: float = 15.0,
     api_timeout_seconds: int = 120,
     api_max_retries: int = 6,
+    image_poll_timeout_seconds: float = 120.0,
+    image_poll_interval_seconds: float = 3.0,
     tz_name: str = "America/New_York",
     run_id: Optional[str] = None,
     job_name: str = DEFAULT_JOB_NAME,
@@ -2528,6 +2881,11 @@ def run(
         raise ValueError("site_code is required.")
     if not gp._safe_str(console_core_url):
         raise ValueError("console_core_url is required.")
+
+    image_poll_timeout_seconds = float(image_poll_timeout_seconds)
+    image_poll_interval_seconds = float(image_poll_interval_seconds)
+    if image_poll_timeout_seconds < 0 or image_poll_interval_seconds <= 0:
+        raise ValueError("Image poll timeout must be >= 0 and interval must be > 0.")
 
     live_mode = not bool(dry_run)
     if live_mode and not confirmed:
@@ -2575,7 +2933,7 @@ def run(
     gc, google_auth = gp._build_gspread_client(
         google_secret
     )
-    console = gc.open_by_url(console_core_url)
+    console = gp._sheets_retry("open Console Core", lambda: gc.open_by_url(console_core_url))
 
     progress(
         2,
@@ -2605,11 +2963,10 @@ def run(
         runlog_sheet_label,
     )
 
-    create_book = gc.open_by_url(create_url)
-    config_book = gc.open_by_url(config_url)
-    runlog_ws = gc.open_by_url(
-        runlog_url
-    ).worksheet(tab_runlog)
+    create_book = gp._sheets_retry("open create_generic workbook", lambda: gc.open_by_url(create_url))
+    config_book = gp._sheets_retry("open config workbook", lambda: gc.open_by_url(config_url))
+    runlog_book = gp._sheets_retry("open RunLog workbook", lambda: gc.open_by_url(runlog_url))
+    runlog_ws = gp._sheets_retry(f"open {tab_runlog}", lambda: runlog_book.worksheet(tab_runlog))
     logger = gp.RunLogger18(
         worksheet=runlog_ws,
         run_id=run_id,
@@ -2625,26 +2982,11 @@ def run(
             "Read current Input, Defaults, V_Product_Handle, "
             "Cfg__Fields, and Cfg__Locations",
         )
-        input_values = gp._require_worksheet(
-            create_book,
-            tab_input,
-        ).get_all_values()
-        defaults_values = gp._require_worksheet(
-            create_book,
-            tab_defaults,
-        ).get_all_values()
-        product_handle_values = gp._require_worksheet(
-            create_book,
-            tab_product_handle,
-        ).get_all_values()
-        cfg_values = gp._require_worksheet(
-            config_book,
-            tab_cfg_fields,
-        ).get_all_values()
-        location_values = gp._require_worksheet(
-            console,
-            tab_cfg_locations,
-        ).get_all_values()
+        input_values = _read_google_worksheet_values(create_book, tab_input)
+        defaults_values = _read_google_worksheet_values(create_book, tab_defaults)
+        product_handle_values = _read_google_worksheet_values(create_book, tab_product_handle)
+        cfg_values = _read_google_worksheet_values(config_book, tab_cfg_fields)
+        location_values = _read_google_worksheet_values(console, tab_cfg_locations)
 
         cfg_fields = gp._read_cfg_fields(cfg_values)
         input_contract = gp._read_input_matrix(
@@ -2947,6 +3289,8 @@ def run(
                 storefront_product_base_url=storefront_product_base_url,
                 tab_product_handle=tab_product_handle,
                 product_handle_header=product_handle_header,
+                image_poll_timeout_seconds=image_poll_timeout_seconds,
+                image_poll_interval_seconds=image_poll_interval_seconds,
             )
 
         key_iterator = iter(selected_product_keys)
@@ -3078,6 +3422,22 @@ def run(
                         error_reason=outcome["error_reason"],
                     )
 
+                    images = outcome.get("product_result", {}).get("images", {})
+                    if images.get("planned") and status != "SKIPPED_HANDLE_EXISTS":
+                        logger.log(
+                            phase="images", log_type="detail", status=images.get("status", "UNVERIFIED"),
+                            entity_type="PRODUCT", gid=gp._safe_str((outcome["product_response"] or {}).get("id")),
+                            field_key="core.product.images_urls",
+                            message=json.dumps({
+                                "handle": product_key, "planned": images.get("planned", 0),
+                                "ready": images.get("ready", 0), "failed": images.get("failed", 0),
+                                "pending": images.get("pending", 0), "order_status": images.get("order_status"),
+                                "variant_images": [{k: v.get(k, "") for k in ("variant_gid", "status", "media_gid")}
+                                                   for v in images.get("variants", []) if v.get("url")],
+                                "errors": images.get("errors", []),
+                            }, ensure_ascii=False),
+                        )
+
                     flush_interval_elapsed = (
                         time.monotonic()
                         - last_result_flush_at
@@ -3111,7 +3471,7 @@ def run(
                         products_since_result_flush = 0
                         last_result_flush_at = time.monotonic()
 
-                    if status == "FAILED" and stop_on_first_error:
+                    if status in {"FAILED", "PARTIAL_FAILURE"} and stop_on_first_error:
                         stop_requested = True
 
                     if product_progress_every and (
@@ -3173,7 +3533,7 @@ def run(
         elif products_failed:
             final_status = (
                 "PARTIAL_FAILURE"
-                if products_succeeded
+                if products_succeeded or any(item.get("product_created") for item in product_results)
                 else "FAILED"
             )
         else:
@@ -3327,6 +3687,14 @@ def run(
                     for item in product_results
                 ),
                 "api_operations_failed": products_failed,
+                "products_created": sum(bool(item.get("product_created")) for item in product_results),
+                "images_planned": sum(item.get("images", {}).get("planned", 0) for item in product_results),
+                "images_ready": sum(item.get("images", {}).get("ready", 0) for item in product_results),
+                "images_failed": sum(item.get("images", {}).get("failed", 0) for item in product_results),
+                "images_pending": sum(item.get("images", {}).get("pending", 0) for item in product_results),
+                "variant_images_planned": sum(bool(v.get("url")) for item in product_results for v in item.get("images", {}).get("variants", [])),
+                "variant_images_succeeded": sum(v.get("status") == "SUCCESS" for item in product_results for v in item.get("images", {}).get("variants", [])),
+                "products_with_image_errors": sum(item.get("images", {}).get("status") in {"FAILED", "PENDING", "VERIFY_FAILED"} for item in product_results),
                 "products_succeeded": products_succeeded,
                 "products_failed": products_failed,
                 "products_skipped_handle_exists": (

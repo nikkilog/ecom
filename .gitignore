@@ -44,3 +44,4 @@ Thumbs.db
 *credential*.json
 *service-account*.json
 *service_account*.json
+runtime_output/export_product_values_long/DL__ValuesLong__current.csv

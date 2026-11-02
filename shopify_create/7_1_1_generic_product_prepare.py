@@ -19,10 +19,12 @@ Scope
   two-row-header plan.
 - APOLLO simple policy: every non-empty unique ``core.handle`` is one
   independent Product. Preview reports only missing or duplicated Handles.
+  Optional image URLs are validated and gallery order is normalized.
   Other field differences, repeated business keys, and Draft publication
   intent do not create Preview errors or warnings.
 - Product Category, default theme template, and all-channel publishing are
   driven by Defaults with Input nonblank values taking precedence.
+- Support Product Images URLs (pipe / newline / JSON array) and Variant Image URL.
 - Write RunLog evidence.
 
 This module never creates or changes Shopify products. ``Result`` is untouched.
@@ -63,9 +65,10 @@ import gspread
 import pandas as pd
 from google.oauth2.service_account import Credentials
 from zoneinfo import ZoneInfo
+from urllib.parse import urlsplit
 
 
-MODULE_VERSION = "2026-08-02-runtime-boundary-v1"
+MODULE_VERSION = "2026-10-29-theme-template-v1"
 MODULE_PATH = "shopify_create.7_1_1_generic_product_prepare"
 DEFAULT_JOB_NAME = "generic_product_prepare"
 
@@ -120,6 +123,16 @@ SYSTEM_FIELD_DEFINITIONS: Dict[str, Dict[str, str]] = {
     "core.description_html": {
         "display_name": "Description HTML",
         "scope": "PRODUCT",
+        "data_type": "string",
+    },
+    "core.product.images_urls": {
+        "display_name": "Product Images URLs",
+        "scope": "PRODUCT",
+        "data_type": "string",
+    },
+    "core.variant.image_url": {
+        "display_name": "Variant Image URL",
+        "scope": "VARIANT",
         "data_type": "string",
     },
     "core.vendor": {
@@ -280,6 +293,14 @@ SYSTEM_DISPLAY_ALIASES: Dict[str, str] = {
     "Product Handle": "core.handle",
     "Description HTML": "core.description_html",
     "Product Description (HTML)": "core.description_html",
+    "Product Images URLs": "core.product.images_urls",
+    "Product Image URLs": "core.product.images_urls",
+    "Product Images URL": "core.product.images_urls",
+    "Product Image URL": "core.product.images_urls",
+    "Variant Image URL": "core.variant.image_url",
+    "Variant Image URLs": "core.variant.image_url",
+    "Variant Images URLs": "core.variant.image_url",
+    "Variant Image": "core.variant.image_url",
     "Vendor": "core.vendor",
     "Product Type": "core.product_type",
     "Category": "core.category_id",
@@ -337,6 +358,19 @@ SYSTEM_DISPLAY_ALIASES: Dict[str, str] = {
     "Inventory Location": "inventory.location_code",
     "Inventory Quantity": "inventory.quantity",
 }
+
+# Edit Core / Cfg__Fields names are canonical. Accept the v1/v2 names at
+# the Input/Defaults boundary so existing workbooks do not need manual edits.
+SYSTEM_FIELD_KEY_ALIASES = {
+    "core.product_images_urls": "core.product.images_urls",
+    "core.variant_image_url": "core.variant.image_url",
+}
+
+
+def _canonical_create_field_key(value: Any) -> str:
+    key = _safe_str(value)
+    return SYSTEM_FIELD_KEY_ALIASES.get(key, key)
+
 
 AUTO_RESOLVE_ENTITY_PRIORITY = ("PRODUCT", "VARIANT")
 
@@ -544,30 +578,109 @@ _SHEETS_RETRYABLE_TEXT = (
 )
 
 
+def _sheets_exception_chain(exc: BaseException) -> List[BaseException]:
+    """Unwrap Requests/urllib3 nested transport errors without importing SDKs."""
+    pending = [exc]
+    result: List[BaseException] = []
+    seen = set()
+    while pending and len(result) < 32:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        result.append(current)
+        for attribute in ("__cause__", "__context__", "reason"):
+            nested = getattr(current, attribute, None)
+            if isinstance(nested, BaseException):
+                pending.append(nested)
+        pending.extend(arg for arg in current.args if isinstance(arg, BaseException))
+    return result
+
+
+def _sheets_retry_reason(exc: BaseException) -> str:
+    """Classify transient errors, while keeping certificate failures explicit.
+
+    SSL EOF is a dropped transport connection, not a certificate bypass.
+    Do not retry unrelated schema errors, missing Sheets, or authentication
+    errors simply because Requests wraps them in a transport exception.
+    """
+    chain = _sheets_exception_chain(exc)
+    messages = " ".join(str(item).lower() for item in chain)
+    names = {type(item).__name__.lower() for item in chain}
+    if ("sslcertverificationerror" in names or any(token in messages for token in (
+        "certificate_verify_failed", "certificate verify failed",
+        "hostname mismatch", "doesn't match", "does not match hostname",
+        "self-signed certificate", "self signed certificate",
+    ))):
+        return ""
+    for item in chain:
+        response = getattr(item, "response", None)
+        status = getattr(response, "status_code", None)
+        if status is None:
+            status = getattr(response, "status", None)
+        try:
+            if status is not None and int(status) in _SHEETS_RETRYABLE_STATUS:
+                return f"HTTP_{int(status)}"
+        except (TypeError, ValueError):
+            pass
+    if any(token in messages for token in (
+        "unexpected_eof_while_reading", "eof occurred in violation of protocol",
+        "ssl connection has been closed unexpectedly", "ssleoferror",
+    )) or "ssleoferror" in names:
+        return "TLS_EOF"
+    # SSL protocol/certificate problems other than EOF need explicit diagnosis.
+    if any("ssl" in name for name in names):
+        return ""
+    for item in chain:
+        if isinstance(item, (TimeoutError, ConnectionResetError, ConnectionAbortedError)):
+            return "TRANSIENT_CONNECTION"
+        if (type(item).__module__.startswith(("requests.", "urllib3."))
+                and type(item).__name__ in {
+                    "Timeout", "ConnectTimeout", "ReadTimeout", "ConnectionError",
+                    "ConnectTimeoutError", "ReadTimeoutError", "NewConnectionError",
+                    "NameResolutionError", "ProtocolError", "ChunkedEncodingError",
+                }):
+            return "TRANSIENT_CONNECTION"
+    if any(token in messages for token in (
+        "connection reset by peer", "connection aborted", "remote end closed connection",
+        "temporary failure in name resolution", "read timed out", "connect timed out",
+        "connection timed out", "connection refused",
+    )):
+        return "TRANSIENT_CONNECTION"
+    if any(token in messages for token in _SHEETS_RETRYABLE_TEXT):
+        return "TRANSIENT_API"
+    return ""
+
+
 def _sheets_retry(label: str, func, attempts: int = 6):
-    """Run one Google Sheets operation with bounded transient retry."""
+    """Retry transient Sheets API and transport errors, keeping TLS verification.
+
+    The default is six total attempts, with a bounded delay and visible logs.
+    Retry the supplied operation only; never rerun an entire Notebook or
+    replay Shopify product creation as a consequence of a Sheets error.
+    """
     attempts = max(int(attempts), 1)
-    last_error: Optional[Exception] = None
     for attempt in range(1, attempts + 1):
         try:
-            return func()
+            value = func()
         except Exception as exc:
-            last_error = exc
-            status = getattr(getattr(exc, "response", None), "status_code", None)
-            text = str(exc).lower()
-            retryable = (
-                status in _SHEETS_RETRYABLE_STATUS
-                or any(token in text for token in _SHEETS_RETRYABLE_TEXT)
-            )
-            if not retryable or attempt >= attempts:
+            reason = _sheets_retry_reason(exc)
+            if not reason:
+                raise
+            if attempt >= attempts:
+                print(f"[Sheets retry exhausted] {label} | attempts={attempts} | reason={reason} | error={type(exc).__name__}", flush=True)
                 raise
             delay = min(20.0, (2 ** (attempt - 1)) + (0.25 * attempt))
             print(
                 f"[Sheets retry] {label} | attempt={attempt}/{attempts} "
-                f"| sleep={delay:.2f}s | reason={type(exc).__name__}"
+                f"| sleep={delay:.2f}s | reason={reason} | error={type(exc).__name__}",
+                flush=True,
             )
             time.sleep(delay)
-    raise RuntimeError(f"Sheets operation failed: {label}: {last_error}")
+        else:
+            if attempt > 1:
+                print(f"[Sheets recovered] {label} | attempt={attempt}/{attempts}", flush=True)
+            return value
 
 
 def _safe_str(value: Any) -> str:
@@ -1218,7 +1331,7 @@ def _resolve_input_field_keys(
         start=1,
     ):
         display_name = _normalize_header(display_name)
-        provided_key = _safe_str(provided_key)
+        provided_key = _canonical_create_field_key(provided_key)
 
         if not display_name and not provided_key:
             resolved.append("")
@@ -1553,7 +1666,7 @@ def _read_defaults_matrix(
     config_keys: Dict[str, int] = {}
     for source_row, row in enumerate(values[1:], start=2):
         padded = list(row) + [""] * max(0, len(headers) - len(row))
-        field_key = _safe_str(
+        field_key = _canonical_create_field_key(
             padded[header_map["field_key"]]
         )
         config_key = _safe_str(
@@ -1947,6 +2060,110 @@ def _field_scope(
     return _safe_str((definition or {}).get("scope")).upper()
 
 
+
+IMAGE_FIELDS = {"core.product.images_urls", "core.variant.image_url"}
+MAX_PRODUCT_IMAGES = 250
+
+
+def _parse_image_urls(value: Any, *, single: bool = False) -> List[str]:
+    """Accept pipe/newline-separated URLs or a JSON string array in order.
+
+    Do not split commas, ampersands, or query strings inside signed URLs.
+    Only whitespace around each URL is removed; URL case is preserved.
+    No network calls are made during Prepare or Dry Run.
+    """
+    if isinstance(value, (list, tuple)):
+        raw_urls = list(value)
+    else:
+        text = _safe_str(value)
+        if not text:
+            return []
+        if text.startswith("["):
+            try:
+                raw_urls = json.loads(text)
+            except (ValueError, TypeError) as exc:
+                raise ValueError("Image URLs must be a valid JSON string array, pipe-separated URLs, or one URL per line.") from exc
+            if not isinstance(raw_urls, list):
+                raise ValueError("Image URLs JSON must be an array of strings.")
+        else:
+            # Exported Product Images URLs use "URL1 | URL2". Split only
+            # explicit pipe/newline delimiters; preserve commas, semicolons,
+            # ampersands and encoded %7C inside the URL/query string.
+            # JSON list elements are already explicit URLs and are not split.
+            raw_urls = re.split(r"[|\r\n]+", text)
+
+    urls: List[str] = []
+    seen = set()
+    for raw in raw_urls:
+        if not isinstance(raw, str):
+            raise ValueError("Every image URL must be a string.")
+        url = raw.strip()
+        if not url:
+            continue
+        try:
+            parts = urlsplit(url)
+            valid = (
+                parts.scheme.lower() in {"http", "https"}
+                and parts.hostname
+                and parts.username is None
+                and parts.password is None
+                and not any(char.isspace() or ord(char) < 32 for char in url)
+            )
+            # Force validation of malformed ports as well.
+            parts.port
+        except ValueError:
+            valid = False
+        if not valid:
+            # Avoid printing signed URLs in exception messages.
+            raise ValueError(f"Image URL #{len(urls) + 1} must be an absolute HTTP(S) URL without credentials or unescaped whitespace.")
+        if url not in seen:
+            urls.append(url)
+            seen.add(url)
+    if single and len(urls) > 1:
+        raise ValueError("Variant Image URL supports one distinct image per Variant row.")
+    return urls
+
+
+def _image_plan(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Product images first, then any Variant-only images; deduplicate by URL."""
+    gallery: List[str] = []
+    seen = set()
+    variant_urls: List[str] = []
+    for row in rows:
+        for url in _parse_image_urls(row.get("core.product.images_urls")):
+            if url not in seen:
+                gallery.append(url)
+                seen.add(url)
+    for row in rows:
+        urls = _parse_image_urls(row.get("core.variant.image_url"), single=True)
+        url = urls[0] if urls else ""
+        variant_urls.append(url)
+        if url and url not in seen:
+            gallery.append(url)
+            seen.add(url)
+    if len(gallery) > MAX_PRODUCT_IMAGES:
+        raise ValueError(f"Product gallery exceeds {MAX_PRODUCT_IMAGES} distinct images.")
+    return {"urls": gallery, "variant_urls": variant_urls}
+
+
+def _normalize_template_suffix(value: Any) -> str:
+    """Normalize a product template suffix after Input/Defaults precedence.
+
+    Accept suffixes and product JSON/Liquid filenames, as Edit ThemeTemplate
+    does. CLEAR/NULL/None and the default product filename mean the default
+    product template. An explicit nonblank default marker overrides Defaults.
+    Preserve suffix case; no Shopify calls or theme-file changes are made.
+    """
+    text = _safe_str(value)
+    if text.lower() in {"", "clear", "null", "none"}:
+        return ""
+    text = re.sub(r"^templates/", "", text)
+    if text in {"product.json", "product.liquid"}:
+        return ""
+    text = re.sub(r"^product\.", "", text)
+    return re.sub(r"\.(json|liquid)$", "", text)
+
+
 def _normalize_typed_value(
     field_key: str,
     value: str,
@@ -1955,8 +2172,14 @@ def _normalize_typed_value(
     text = _safe_str(value)
     if not text:
         return ""
+    if field_key == "core.template_suffix":
+        return _normalize_template_suffix(text)
     definition = _field_definition(field_key, cfg_fields) or {}
     data_type = _safe_str(definition.get("data_type")).lower()
+
+    if field_key in IMAGE_FIELDS:
+        urls = _parse_image_urls(value, single=field_key == "core.variant.image_url")
+        return (urls[0] if urls else "") if field_key == "core.variant.image_url" else json.dumps(urls, ensure_ascii=False)
 
     if field_key == "inventory.quantity":
         normalized = _integer_text(text)
@@ -2156,9 +2379,9 @@ def _build_prepare_plan(
     """Build the APOLLO simple Preview.
 
     Blocking policy:
-    - DUPLICATE_HANDLE only
+    - DUPLICATE_HANDLE or invalid optional image input
 
-    Everything else is passed through without Preview errors or warnings.
+    Other non-image fields keep the existing permissive Preview policy.
     Shopify/API validation can still return an execution error during Apply.
     """
     input_field_keys = list(input_contract["field_keys"])
@@ -2242,8 +2465,32 @@ def _build_prepare_plan(
                     raw,
                     cfg_fields,
                 )
-            except (ValueError, TypeError):
+            except (ValueError, TypeError) as exc:
                 values[field_key] = raw
+                if field_key in IMAGE_FIELDS:
+                    _add_issue(row_state, "ERROR", "INVALID_IMAGE_URL", f"{field_key}: {exc}")
+
+    # Image gallery is a Product-level ordered union across its Variant rows.
+    # Other Product fields keep the existing per-row Defaults behavior.
+    image_groups: Dict[str, List[Dict[str, Any]]] = {}
+    for row_state in active_rows:
+        handle = _safe_str(row_state["values"].get("core.handle"))
+        group_key = handle or f"__row_{row_state['source_row']}"
+        image_groups.setdefault(group_key, []).append(row_state)
+    for group in image_groups.values():
+        if any(row["errors"] for row in group):
+            continue
+        try:
+            images = _image_plan([row["values"] for row in group])
+        except ValueError as exc:
+            for row in group:
+                _add_issue(row, "ERROR", "INVALID_IMAGE_PLAN", str(exc))
+            continue
+        if images["urls"]:
+            if "core.product.images_urls" not in all_field_keys:
+                all_field_keys.append("core.product.images_urls")
+            for row in group:
+                row["values"]["core.product.images_urls"] = json.dumps(images["urls"], ensure_ascii=False)
 
     # Input is Variant-grain and sys.product_key defines the Product group.
     # Multiple Variants in one Product group normally share one Handle.
