@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-SCRIPT_BUILD = "2026-10-18-wide-keep-split-v2"
+SCRIPT_BUILD = "2026-11-12-wide-owner-qualified-r1"
 
 MODULE_PATH = "shopify_pre_edit.0_1_1_metafields_wide_to_long"
-MODULE_VERSION = "2026-10-18-wide-keep-split-v2"
+MODULE_VERSION = "2026-11-12-wide-owner-qualified-r1"
 DEFAULT_JOB_NAME = "wide_to_long"
 
 import base64
@@ -1367,7 +1367,7 @@ def build_cfg_maps(
     cfg_match_column_candidates: list[str],
     cfg_key_column_candidates: list[str],
     cfg_entity_column_candidates: list[str],
-) -> tuple[dict[str, str], dict[str, str], dict[str, dict[str, str]], dict[str, str]]:
+) -> tuple[dict[str, str], dict[str, str], dict[str, dict[str, Any]], dict[str, str]]:
     values = _with_sheets_retry(
         lambda: ws_cfg.get_all_values(),
         action="cfg_fields.read",
@@ -1396,7 +1396,8 @@ def build_cfg_maps(
 
     map_name_to_key: dict[str, str] = {}
     map_key_to_entity: dict[str, str] = {}
-    map_key_meta: dict[str, dict[str, str]] = {}
+    map_key_meta: dict[str, dict[str, Any]] = {}
+    candidates_by_key: dict[str, list[dict[str, str]]] = {}
 
     for r in values[1:]:
         key = r[key_idx].strip() if key_idx < len(r) else ""
@@ -1412,9 +1413,6 @@ def build_cfg_maps(
         # Also allow header to be the field_key directly.
         map_name_to_key[norm_header(key)] = key
 
-        if not _is_blank(entity):
-            map_key_to_entity[key] = entity
-
         meta = {
             "field_key": key,
             "entity_type": entity,
@@ -1422,7 +1420,18 @@ def build_cfg_maps(
         }
         for meta_name, idx in optional_idxs.items():
             meta[meta_name] = r[idx].strip() if idx is not None and idx < len(r) else ""
-        map_key_meta[key] = meta
+        candidates_by_key.setdefault(key, []).append(meta)
+
+    # A field_key is only unique within its owner type. Keep every candidate
+    # instead of letting COLLECTION/PAGE/etc. overwrite PRODUCT metadata.
+    for key, candidates in candidates_by_key.items():
+        entities = {m["entity_type"] for m in candidates if m["entity_type"]}
+        if len(entities) == 1:
+            map_key_to_entity[key] = next(iter(entities))
+        if len(candidates) == 1:
+            map_key_meta[key] = candidates[0]
+        else:
+            map_key_meta[key] = {"field_key": key, "_candidates": candidates}
 
     cfg_meta = {
         "match_col": header[match_idx],
@@ -1440,6 +1449,65 @@ def build_cfg_maps(
     )
 
     return map_name_to_key, map_key_to_entity, map_key_meta, cfg_meta
+
+
+def resolve_cfg_field_meta(
+    field_key: str,
+    header: Any,
+    map_key_to_entity: dict[str, str],
+    map_key_meta: dict[str, dict[str, Any]],
+    owner_cols: dict[str, int],
+) -> dict[str, str]:
+    """Resolve one Wide column to its owner-qualified Cfg__Fields record.
+
+    Exact configured display names distinguish Product Title / Variant Title.
+    For a bare shared key, use the available owner only when it is unique.
+    Never choose by Cfg__Fields row order.
+    """
+    stored = map_key_meta.get(field_key)
+    if stored is None:
+        return {
+            "field_key": field_key,
+            "entity_type": map_key_to_entity.get(field_key, ""),
+        }
+    candidates = stored.get("_candidates")
+    if candidates is None:
+        return stored
+
+    candidates = list(candidates)
+    name_matches = [
+        m for m in candidates
+        if m.get("display_name") and norm_header(m["display_name"]) == norm_header(header)
+    ]
+    if name_matches:
+        candidates = name_matches
+
+    if len(candidates) > 1:
+        available = [
+            m for m in candidates
+            if OWNER_ID_KEYS.get(normalize_entity_type(m.get("entity_type"))) in owner_cols
+        ]
+        if available:
+            candidates = available
+
+    # Aliases of the same owner/key are OK only when their actual metadata
+    # agrees. Different types or write policies must not be picked arbitrarily.
+    signatures = {
+        tuple(sorted((k, v) for k, v in m.items() if k != "display_name"))
+        for m in candidates
+    }
+    if len(signatures) != 1:
+        choices = [
+            f"{m.get('entity_type', '')}|{m.get('display_name', '')}"
+            for m in candidates
+        ]
+        raise ValueError(
+            "❌ Wide 字段对应多个 Cfg__Fields 定义，无法唯一确定所属对象或字段类型。\n"
+            f"header={header!r} | field_key={field_key!r}"
+            f" | candidates={sorted(choices)!r}"
+            "；请使用对应对象的明确字段名，或核对配置中的重复定义。"
+        )
+    return candidates[0]
 
 
 def should_output_field(field_key: str, meta: dict[str, str], *, exclude_display_only: bool = True) -> bool:
@@ -1875,7 +1943,7 @@ def write_wide_keys_from_cfg(
 def build_long_rows(
     values_2d: list[list[Any]],
     map_key_to_entity: dict[str, str],
-    map_key_meta: dict[str, dict[str, str]],
+    map_key_meta: dict[str, dict[str, Any]],
     *,
     include_empty: bool,
     dedup_output: bool,
@@ -1981,12 +2049,8 @@ def build_long_rows(
             skipped_blank_key += 1
             continue
 
-        meta = map_key_meta.get(
-            k,
-            {
-                "field_key": k,
-                "entity_type": map_key_to_entity.get(k, ""),
-            },
+        meta = resolve_cfg_field_meta(
+            k, header1[col_idx], map_key_to_entity, map_key_meta, owner_cols,
         )
 
         if not should_output_field(
@@ -2001,9 +2065,7 @@ def build_long_rows(
         if rules[col_idx] == "SPLIT" and not field_type.startswith("list."):
             raise ValueError(f"第{col_idx + 1}列 {k}: 只有列表字段允许 SPLIT")
 
-        cfg_entity = normalize_entity_type(
-            map_key_to_entity.get(k, meta.get("entity_type", ""))
-        )
+        cfg_entity = normalize_entity_type(meta.get("entity_type", ""))
 
         if single_owner_mode:
             # The Wide owner header wins. This is the key fix.
@@ -2335,7 +2397,7 @@ def run(
 
         map_name_to_key: dict[str, str] = {}
         map_key_to_entity: dict[str, str] = {}
-        map_key_meta: dict[str, dict[str, str]] = {}
+        map_key_meta: dict[str, dict[str, Any]] = {}
 
         if do_write_wide_keys or do_build_long:
             map_name_to_key, map_key_to_entity, map_key_meta, cfg_meta = build_cfg_maps(

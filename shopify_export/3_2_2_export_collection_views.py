@@ -54,7 +54,7 @@ SCOPES = [
 ]
 
 MODULE_PATH = "shopify_export.3_2_2_export_collection_views"
-MODULE_VERSION = "2026-08-01-runtime-boundary-v1"
+MODULE_VERSION = "2026-11-12-collection-sources-v1"
 DEFAULT_JOB_NAME = JOB_NAME
 
 def _clean_str(x: Any) -> str:
@@ -759,15 +759,40 @@ COLLECTION_BASE_SELECTION = """
         updatedAt
         templateSuffix
         image { url }
+""".strip()
+
+LEGACY_RULE_SELECTION = """
         ruleSet {
           appliedDisjunctively
           rules {
             column
             relation
             condition
+            conditionObject {
+              ... on CollectionRuleMetafieldCondition {
+                metafieldDefinition { id name namespace key ownerType }
+              }
+            }
           }
         }
 """.strip()
+
+METAFIELD_DEFINITION_SELECTION = "definition { id name namespace key ownerType }"
+CATEGORY_SELECTION = "values { category { id fullName } includeDescendants } matchType"
+COLLECTION_REFERENCE_SELECTION = "{ id handle title }"
+
+MULTI_VALUE_CONDITIONS = (
+    "ProductTag", "ProductTitle", "ProductType", "ProductVendor", "ProductStatus",
+    "VariantTitle", "MetafieldString", "MetafieldStringList", "Unknown",
+)
+EXCLUSION_CONDITIONS = {
+    "ProductTag": "values matchType",
+    "ProductType": "values matchType",
+    "ProductVendor": "values matchType",
+    "ProductCategory": CATEGORY_SELECTION,
+    "Collection": f"values {COLLECTION_REFERENCE_SELECTION} matchType",
+    "Unknown": "values matchType",
+}
 
 TOKEN_RE = re.compile(r"\{([^{}]+)\}")
 MF_VALUE_RE = re.compile(
@@ -786,6 +811,28 @@ URL_FORMULA_RE = re.compile(
 
 class CollectionViewExportError(RuntimeError):
     pass
+
+
+class ShopifyQueryCostError(CollectionViewExportError):
+    pass
+
+
+@dataclass(frozen=True)
+class CollectionRule:
+    field: str
+    operator: str
+    value: Any
+    product_metafield: bool = False
+    metafield_key: str = ""
+    value_match: str = ""
+
+
+@dataclass(frozen=True)
+class CollectionRules:
+    kind: str
+    match: str = ""
+    rules: Tuple[CollectionRule, ...] = ()
+    groups: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -887,13 +934,21 @@ class ShopifyClient:
                 response.raise_for_status()
                 data = response.json()
                 if data.get("errors"):
-                    raise CollectionViewExportError(f"Shopify GraphQL errors: {data['errors']}")
+                    errors = data["errors"]
+                    if any(
+                        (error.get("extensions") or {}).get("code") == "MAX_COST_EXCEEDED"
+                        for error in errors
+                    ):
+                        raise ShopifyQueryCostError(f"Shopify GraphQL cost limit: {errors}")
+                    raise CollectionViewExportError(f"Shopify GraphQL errors: {errors}")
                 if "data" not in data:
                     raise CollectionViewExportError(f"Shopify GraphQL response missing data: {data}")
 
                 self.call_count += 1
                 return data["data"]
 
+            except ShopifyQueryCostError:
+                raise
             except Exception as exc:  # retry transport, HTTP and GraphQL errors
                 last_error = exc
                 if attempt >= self.retry:
@@ -1273,7 +1328,13 @@ def _load_views(
                 )
 
             base_definition = field_defs.get(field_id)
-            if base_definition is None and strict_config:
+            blank_column = (
+                field_id == "COLLECTION|"
+                and bool(_safe_str(row.get("alias")))
+                and not _safe_str(row.get("field_key"))
+                and not _safe_str(row.get("expr"))
+            )
+            if base_definition is None and strict_config and not blank_column:
                 raise CollectionViewExportError(
                     f"field_id is not registered in {CFG_FIELDS_TAB}: {field_id} "
                     f"(view_id={view_id})"
@@ -1285,7 +1346,7 @@ def _load_views(
                     f"Collection view can only use COLLECTION fields: "
                     f"view_id={view_id}, field_id={field_id}, entity_type={definition.entity_type}"
                 )
-            if not definition.expr and definition.source_type != "METAFIELD":
+            if not definition.expr and definition.source_type != "METAFIELD" and not blank_column:
                 raise CollectionViewExportError(
                     f"Collection field has no expr: view_id={view_id}, field_id={field_id}"
                 )
@@ -1533,9 +1594,76 @@ def resolve_online_store_publication_id(
     return "", publications
 
 
+def _uses_collection_sources(api_version: str) -> bool:
+    return api_version == "unstable" or api_version >= "2026-07"
+
+
+def _condition_selection(side: str, conditions: Mapping[str, str]) -> str:
+    fragments = []
+    for kind, fields in conditions.items():
+        relation = "" if kind == "Collection" else f"{kind}Relation: relation"
+        fields = fields.replace(" matchType", f" {kind}Match: matchType")
+        definition = METAFIELD_DEFINITION_SELECTION if kind.startswith("Metafield") else ""
+        fragments.append(
+            f"... on CollectionSource{side}Condition{kind} {{ {relation} {fields} {definition} }}"
+        )
+    return "\n".join(fragments)
+
+
+def _collection_sources_selection(api_version: str) -> str:
+    integer_kind = "MetafieldInt" if api_version >= "2026-10" else "MetafieldInteger"
+    inclusion = {
+        **dict.fromkeys(MULTI_VALUE_CONDITIONS, "values matchType"),
+        **dict.fromkeys(("MetafieldBoolean", "MetafieldDecimal", integer_kind, "VariantInventory"), "value"),
+        "MetafieldMetaobject": "value { id displayName }",
+        "MetafieldMetaobjectList": "values { id displayName } matchType",
+        "ProductCategory": CATEGORY_SELECTION,
+        "VariantPrice": "value { amount currencyCode }",
+        "VariantCompareAtPrice": "value { amount currencyCode }",
+        "VariantWeight": "value { value unit }",
+    }
+    if api_version == "unstable" or api_version >= "2027-01":
+        inclusion["IsPriceReduced"] = ""
+    # Shopify's concrete fragments return different scalar and object shapes.
+    for kind, fields in list(inclusion.items()):
+        if fields:
+            alias = "Values" if fields.startswith("values") else "Value"
+            inclusion[kind] = f"{kind}{alias}: {fields}"
+    exclusion = {
+        kind: f"{kind}Values: {fields}"
+        for kind, fields in EXCLUSION_CONDITIONS.items()
+    }
+    return f"""
+        sources {{
+          __typename
+          id
+          title
+          ... on CollectionConditionsSource {{
+            targetType
+            shareable
+            inclusion {{
+              matchType
+              conditions {{ __typename id {_condition_selection("Inclusion", inclusion)} }}
+              selections(first: 1) {{ nodes {{ __typename }} }}
+            }}
+            exclusion {{
+              matchType
+              conditions {{ __typename id {_condition_selection("Exclusion", exclusion)} }}
+              selections(first: 1) {{ nodes {{ __typename }} }}
+            }}
+          }}
+          ... on CollectionSubCollectionsSource {{
+            collections {COLLECTION_REFERENCE_SELECTION}
+          }}
+        }}
+    """
+
+
 def build_collections_query(
     metafields: Mapping[Tuple[str, str], str],
     include_publication_status: bool,
+    *,
+    api_version: str = "2026-04",
 ) -> str:
     metafield_blocks = []
     for (namespace, key), alias in sorted(metafields.items()):
@@ -1550,8 +1678,12 @@ def build_collections_query(
         variable_defs.append("$pubId:ID!")
         publication_block = "publishedOnPublication(publicationId: $pubId)"
 
+    rule_selection = (
+        _collection_sources_selection(api_version)
+        if _uses_collection_sources(api_version) else LEGACY_RULE_SELECTION
+    )
     fields = "\n        ".join(
-        [COLLECTION_BASE_SELECTION]
+        [COLLECTION_BASE_SELECTION, rule_selection]
         + metafield_blocks
         + ([publication_block] if publication_block else [])
     )
@@ -1575,9 +1707,14 @@ def fetch_all_collections(
     page_size: int,
     sleep_every_n_calls: int,
     sleep_seconds: float,
+    *,
+    api_version: str = "2026-04",
 ) -> Tuple[List[Dict[str, Any]], int]:
     include_status = bool(publication_id)
-    query = build_collections_query(metafields, include_publication_status=include_status)
+    query = build_collections_query(
+        metafields, include_publication_status=include_status, api_version=api_version,
+    )
+    page_size = min(max(int(page_size), 1), 250)
 
     nodes: List[Dict[str, Any]] = []
     after: Optional[str] = None
@@ -1596,7 +1733,14 @@ def fetch_all_collections(
         if include_status:
             variables["pubId"] = publication_id
 
-        data = client.gql(query, variables)
+        try:
+            data = client.gql(query, variables)
+        except ShopifyQueryCostError:
+            if page_size == 1:
+                raise
+            page_size = max(1, page_size // 2)
+            print(f"⚠️ Shopify query cost limit | retrying page with page_size={page_size}")
+            continue
         connection = data.get("collections") or {}
         page_nodes = connection.get("nodes") or []
         nodes.extend(page_nodes)
@@ -1610,7 +1754,10 @@ def fetch_all_collections(
         page_info = connection.get("pageInfo") or {}
         if not page_info.get("hasNextPage"):
             break
-        after = page_info.get("endCursor")
+        next_cursor = page_info.get("endCursor")
+        if not next_cursor or next_cursor == after:
+            raise CollectionViewExportError("Shopify Collections pagination did not advance")
+        after = next_cursor
 
         if sleep_every_n_calls > 0 and page_count % sleep_every_n_calls == 0:
             time.sleep(max(float(sleep_seconds), 0.0))
@@ -1649,15 +1796,139 @@ def _get_path_value(root: Any, path: str) -> Any:
     return current
 
 
-def _friendly_rule(rule: Any) -> str:
-    if not isinstance(rule, Mapping):
-        return ""
-    column = _safe_str(rule.get("column")).lower()
-    relation = _safe_str(rule.get("relation")).lower()
-    condition = _safe_str(rule.get("condition"))
-    if not column or not relation:
-        return ""
-    return " ".join(x for x in [column, relation, condition] if x).strip()
+def _metafield_rule(
+    definition: Mapping[str, Any], operator: str, value: Any, value_match: str,
+    *, product: bool,
+) -> CollectionRule:
+    key = ".".join(part for part in (definition.get("namespace"), definition.get("key")) if part)
+    field = definition.get("name") or key or definition.get("id")
+    if not field:
+        field = "Product metafield (definition unavailable)" if product else "Variant metafield (definition unavailable)"
+    return CollectionRule(field, operator, value, product, key, value_match)
+
+
+def _legacy_rule(rule: Mapping[str, Any]) -> CollectionRule:
+    column = _safe_str(rule.get("column")).upper()
+    operator = _safe_str(rule.get("relation")).upper()
+    value = rule.get("condition")
+    if column in {"PRODUCT_METAFIELD_DEFINITION", "VARIANT_METAFIELD_DEFINITION"}:
+        definition = (rule.get("conditionObject") or {}).get("metafieldDefinition") or {}
+        return _metafield_rule(definition, operator, value, "", product=column.startswith("PRODUCT_"))
+    return CollectionRule(column.lower(), operator, value)
+
+
+def _source_rule(condition: Mapping[str, Any]) -> CollectionRule:
+    kind = re.sub(r"^CollectionSource(?:Inclusion|Exclusion)Condition", "", condition["__typename"])
+    operator = _safe_str(condition.get(f"{kind}Relation"))
+    if kind == "Collection":
+        operator = "IN_COLLECTION"
+    value = condition.get(f"{kind}Values", condition.get(f"{kind}Value"))
+    value_match = _safe_str(condition.get(f"{kind}Match"))
+    if kind.startswith("Metafield"):
+        definition = condition.get("definition") or {}
+        return _metafield_rule(
+            definition, operator, value, value_match, product=definition.get("ownerType") == "PRODUCT",
+        )
+    field = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", kind)
+    if kind == "Unknown":
+        field = "Unknown Shopify condition"
+    return CollectionRule(field, operator, value, value_match=value_match)
+
+
+def _rule_value(value: Any) -> Any:
+    if isinstance(value, list) and len(value) == 1:
+        value = value[0]
+    if isinstance(value, (list, dict)):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    if value is None or isinstance(value, bool):
+        return _safe_str(value)
+    return value
+
+
+def _rule_operator(rule: CollectionRule) -> str:
+    if isinstance(rule.value, list) and len(rule.value) > 1 and rule.value_match:
+        return f"{rule.operator} ({rule.value_match} VALUES)".strip()
+    return rule.operator
+
+
+def _friendly_rule(rule: CollectionRule) -> str:
+    field = rule.field
+    if rule.metafield_key and rule.metafield_key != field:
+        field = f"{field} ({rule.metafield_key})"
+    return " ".join(
+        part for part in (field, _rule_operator(rule).lower(), str(_rule_value(rule.value))) if part
+    )
+
+
+def _collection_rules(node: Mapping[str, Any]) -> CollectionRules:
+    sources = node.get("sources")
+    if not sources:
+        legacy = node.get("ruleSet")
+        if not isinstance(legacy, Mapping):
+            return CollectionRules("MANUAL")
+        match = "ANY" if legacy.get("appliedDisjunctively") else "ALL"
+        rules = tuple(_legacy_rule(rule) for rule in legacy.get("rules") or [])
+        groups = (f"INCLUDE {match} [1–{len(rules)}]",) if rules else ()
+        return CollectionRules("SMART", match, rules, groups)
+
+    rules = []
+    groups = []
+    kind = "FLEXIBLE"
+    match = ""
+    for index, source in enumerate(sources, start=1):
+        title = _safe_str(source.get("title"))
+        target = _safe_str(source.get("targetType"))
+        label = f"Source {index}" + (f" ({title})" if title else "")
+        if source["__typename"] == "CollectionSubCollectionsSource":
+            references = source.get("collections") or []
+            rules.append(CollectionRule("Sub-collections", "IN_COLLECTION", references))
+            groups.append(f"{label} SUB-COLLECTIONS [{len(rules)}]")
+            continue
+        if source["__typename"] != "CollectionConditionsSource":
+            groups.append(f"{label} {source['__typename']}")
+            continue
+
+        inclusion = source.get("inclusion") or {}
+        exclusion = source.get("exclusion") or {}
+        include_conditions = inclusion.get("conditions") or []
+        exclude_conditions = exclusion.get("conditions") or []
+        includes_selections = bool((inclusion.get("selections") or {}).get("nodes"))
+        excludes_selections = bool((exclusion.get("selections") or {}).get("nodes"))
+        label = f"{label} {target}"
+        if source.get("shareable"):
+            label += " (SHARED)"
+        if len(sources) == 1 and target == "PRODUCTS" and not source.get("shareable"):
+            if not exclude_conditions and not excludes_selections:
+                if not include_conditions:
+                    kind = "MANUAL"
+                elif not includes_selections:
+                    kind = "SMART"
+                    match = _safe_str(inclusion.get("matchType"))
+
+        collection_exclusions = [
+            condition for condition in exclude_conditions
+            if condition["__typename"] == "CollectionSourceExclusionConditionCollection"
+        ]
+        other_exclusions = [
+            condition for condition in exclude_conditions
+            if condition["__typename"] != "CollectionSourceExclusionConditionCollection"
+        ]
+        for side, conditions, logic in (
+            ("INCLUDE", include_conditions, inclusion.get("matchType")),
+            ("EXCLUDE", other_exclusions, exclusion.get("matchType")),
+            ("EXCLUDE COLLECTIONS", collection_exclusions, "ANY"),
+        ):
+            if conditions:
+                start = len(rules) + 1
+                rules.extend(_source_rule(condition) for condition in conditions)
+                span = str(start) if start == len(rules) else f"{start}–{len(rules)}"
+                groups.append(f"{label} {side} {logic or '(match mode unavailable)'} [{span}]")
+        if includes_selections:
+            groups.append(f"{label} MANUAL INCLUSIONS")
+        if excludes_selections:
+            groups.append(f"{label} MANUAL EXCLUSIONS")
+
+    return CollectionRules(kind, match, tuple(rules), tuple(groups))
 
 
 def _normalise_metafield_value(value: Any, data_type: str) -> Any:
@@ -1740,6 +2011,10 @@ def evaluate_field(
     expr = definition.expr.strip()
     expr_lower = expr.lower()
 
+    if field_id == "COLLECTION|" and not expr:
+        cache[field_id] = ""
+        return ""
+
     if expr.startswith("collection."):
         raw = _get_path_value(node, expr)
         if isinstance(raw, (dict, list)):
@@ -1751,24 +2026,21 @@ def evaluate_field(
         cache[field_id] = value
         return value
 
+    export_rules = node.get("_export_rules") or _collection_rules(node)
     if expr_lower == 'if_not_null(collection.ruleset,"smart","manual")':
-        value = "SMART" if node.get("ruleSet") is not None else "MANUAL"
+        value = export_rules.kind
         cache[field_id] = value
         return value
 
     if expr_lower == 'if(collection.ruleset.applieddisjunctively,"any","all")':
-        rule_set = node.get("ruleSet")
-        if not isinstance(rule_set, Mapping):
-            value = ""
-        else:
-            value = "any" if bool(rule_set.get("appliedDisjunctively")) else "all"
+        value = export_rules.match.lower()
         cache[field_id] = value
         return value
 
     rule_match = RULE_TEXT_RE.match(expr)
     if rule_match:
         index = int(rule_match.group(1))
-        rules = (node.get("ruleSet") or {}).get("rules") or []
+        rules = export_rules.rules
         value = _friendly_rule(rules[index]) if index < len(rules) else ""
         cache[field_id] = value
         return value
@@ -1792,8 +2064,10 @@ def build_collection_records(
 ) -> List[Dict[str, Any]]:
     records: List[Dict[str, Any]] = []
     for node in nodes:
+        export_rules = _collection_rules(node)
+        node = {**node, "_export_rules": export_rules}
         cache: Dict[str, Any] = {}
-        record: Dict[str, Any] = {}
+        record: Dict[str, Any] = {"_export_rules": export_rules}
         for field_id, definition in required_definitions.items():
             record[field_id] = evaluate_field(
                 definition,
@@ -1894,6 +2168,37 @@ def _retry_sheet_call(label: str, func, retry: int = 6):
     )
 
 
+def _append_rule_columns(
+    headers: List[str], body: List[List[Any]], records: Sequence[Dict[str, Any]],
+) -> None:
+    summaries = [record["_export_rules"] for record in records]
+    headers.append("Collection Rule Groups")
+    for row, summary in zip(body, summaries):
+        row.append("\n".join(summary.groups))
+
+    width = max((len(summary.rules) for summary in summaries), default=0)
+    for index in range(width):
+        slot = [
+            summary.rules[index] if index < len(summary.rules) else None
+            for summary in summaries
+        ]
+        number = index + 1
+        headers.append(f"PRODUCT_METAFIELD-{number}")
+        show_other_fields = any(rule and not rule.product_metafield for rule in slot)
+        show_keys = any(rule and rule.metafield_key for rule in slot)
+        if show_other_fields:
+            headers.append(f"Rule Field-{number}")
+        if show_keys:
+            headers.append(f"Metafield Key-{number}")
+        headers.extend((f"Operator-{number}", f"Value-{number}"))
+        for row, rule in zip(body, slot):
+            row.append(rule.field if rule and rule.product_metafield else "")
+            if show_other_fields:
+                row.append(rule.field if rule and not rule.product_metafield else "")
+            if show_keys:
+                row.append(rule.metafield_key if rule else "")
+            row.extend((_rule_operator(rule), _rule_value(rule.value)) if rule else ("", ""))
+
 
 def write_view_table(
     spreadsheet,
@@ -1902,12 +2207,19 @@ def write_view_table(
     write_mode: str,
     chunk_rows: int,
     retry: int,
+    *,
+    expand_rule_columns: bool = False,
 ) -> Dict[str, Any]:
-    headers = _make_unique_headers([field.alias for field in view.fields])
+    headers = [field.alias for field in view.fields]
     body = [
         [record.get(field.field_id, "") for field in view.fields]
         for record in records
     ]
+    if expand_rule_columns and any(RULE_TEXT_RE.match(field.field_def.expr) for field in view.fields):
+        if _safe_str(write_mode).upper() == "APPEND":
+            raise CollectionViewExportError("Expanded Collection rule columns require WRITE_MODE='REPLACE'")
+        _append_rule_columns(headers, body, records)
+    headers = _make_unique_headers(headers)
 
     ws = ensure_worksheet(
         spreadsheet,
@@ -2095,6 +2407,8 @@ def run(
     console_core_url: str,
     gsheet_sa_b64: str,
     shopify_token: str,
+    shopify_api_version: Optional[str] = None,
+    expand_rule_columns: bool = False,
     view_toggles: Optional[Dict[str, bool]] = None,
     global_filters: Optional[Dict[str, Any]] = None,
     filter_mode: str = "AND",
@@ -2132,7 +2446,7 @@ def run(
         site_code=site_code_norm,
         console_core_url=_safe_str(console_core_url),
         shop_domain=_safe_str(account_cfg.get("SHOP_DOMAIN")),
-        api_version=_safe_str(account_cfg.get("SHOPIFY_API_VERSION")),
+        api_version=_safe_str(shopify_api_version) or _safe_str(account_cfg.get("SHOPIFY_API_VERSION")),
         storefront_base_url=_normalise_url_root(account_cfg.get("STOREFRONT_BASE_URL", "")),
         admin_base_url=_normalise_url_root(account_cfg.get("ADMIN_BASE_URL", "")),
         runlog_label=_safe_str(runlog_label),
@@ -2245,6 +2559,7 @@ def run(
             page_size=runtime.page_size,
             sleep_every_n_calls=runtime.sleep_every_n_calls,
             sleep_seconds=runtime.sleep_seconds,
+            api_version=runtime.api_version,
         )
         records = build_collection_records(
             nodes=nodes,
@@ -2279,6 +2594,7 @@ def run(
                 write_mode=runtime.write_mode,
                 chunk_rows=runtime.write_chunk_rows,
                 retry=runtime.retry,
+                expand_rule_columns=expand_rule_columns,
             )
             result["target_sheet_url"] = output_url_cache[label]
             result["rows_before_filter"] = len(records)
@@ -2300,7 +2616,7 @@ def run(
                     rows_skipped=len(records) - len(filtered),
                     message=(
                         f"view ok | target={label}/{view.target_sheet} "
-                        f"| rows={len(filtered)} | cols={len(view.fields)}"
+                        f"| rows={len(filtered)} | cols={result['cols_written']}"
                     ),
                 )
             )
@@ -2308,7 +2624,7 @@ def run(
             if verbose:
                 print(
                     f"✅ view={view.view_id} | target={label}/{view.target_sheet} "
-                    f"| rows={len(filtered)} | cols={len(view.fields)}"
+                    f"| rows={len(filtered)} | cols={result['cols_written']}"
                 )
 
         total_written = sum(int(x.get("rows_written", 0)) for x in output_results)
@@ -2345,6 +2661,7 @@ def run(
             "run_id": run_id,
             "job_name": JOB_NAME,
             "site_code": runtime.site_code,
+            "shopify_api_version": runtime.api_version,
             "config_sheet_url": config_url,
             "collection_count": len(records),
             "page_count": page_count,

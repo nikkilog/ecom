@@ -65,7 +65,7 @@ SCOPES = [
 
 FIELD_DEF: Dict[str, Dict[str, Any]] = {}
 
-EXPORT_IDX_TABLES_PATCH_VERSION = "2026-05-24-calc-fields-in-fetch-v2"
+EXPORT_IDX_TABLES_PATCH_VERSION = "2026-11-09-shopify-throttle-retry-r01"
 MODULE_PATH = "shopify_export.3_1_1_export_product_idx_tables"
 MODULE_VERSION = EXPORT_IDX_TABLES_PATCH_VERSION
 DEFAULT_JOB_NAME = "export_product_idx_tables"
@@ -827,6 +827,7 @@ class ShopifyClient:
 
     def __post_init__(self):
         self.url = f"https://{self.shop_domain}/admin/api/{self.api_version}/graphql.json"
+        self._reported_api_version = False
         self.sess = requests.Session()
         self.sess.headers.update({
             "X-Shopify-Access-Token": self.access_token,
@@ -838,7 +839,6 @@ class ShopifyClient:
 
         for i in range(max_retry):
             resp = self.sess.post(self.url, json=payload, timeout=self.timeout)
-            txt = resp.text
 
             if resp.status_code in (429, 500, 502, 503, 504):
                 sleep_s = min(2 ** i, 10)
@@ -848,8 +848,41 @@ class ShopifyClient:
             resp.raise_for_status()
             data = resp.json()
 
-            if data.get("errors"):
-                raise RuntimeError(f"Shopify GraphQL errors: {json.dumps(data['errors'], ensure_ascii=False)}")
+            if not self._reported_api_version:
+                served_version = resp.headers.get("X-Shopify-API-Version")
+                if served_version:
+                    level = "INFO" if served_version == self.api_version else "WARNING"
+                    print(
+                        f"{level} | Shopify API version | "
+                        f"requested={self.api_version} served={served_version}"
+                    )
+                    self._reported_api_version = True
+
+            cost = (data.get("extensions") or {}).get("cost") or {}
+            status = cost.get("throttleStatus") or {}
+            requested = cost.get("requestedQueryCost")
+            available = status.get("currentlyAvailable")
+            restore = status.get("restoreRate")
+            has_budget = available is not None and restore is not None and restore > 0
+
+            errors = data.get("errors") or []
+            if errors:
+                throttled = all(
+                    (error.get("extensions") or {}).get("code") == "THROTTLED"
+                    for error in errors
+                )
+                if throttled and i + 1 < max_retry:
+                    delay = min(2 ** i, 10)
+                    if has_budget and requested is not None:
+                        delay = max(delay, (requested - available) / restore + 0.25)
+                    print(
+                        f"WARNING | Shopify THROTTLED | retry {i + 1}/{max_retry - 1} in {delay:.2f}s"
+                        f" | requested_cost={requested} available={available} restore_rate={restore}"
+                    )
+                    time.sleep(delay)
+                    continue
+
+                raise RuntimeError(f"Shopify GraphQL errors: {json.dumps(errors, ensure_ascii=False)}")
 
             user_errors = []
             d = data.get("data") or {}
@@ -860,13 +893,12 @@ class ShopifyClient:
             if user_errors:
                 raise RuntimeError(f"Shopify userErrors: {json.dumps(user_errors, ensure_ascii=False)}")
 
-            ext = data.get("extensions", {}) or {}
-            ts = (ext.get("cost", {}) or {}).get("throttleStatus", {}) or {}
-            currently = ts.get("currentlyAvailable")
-            restore = ts.get("restoreRate")
-            if currently is not None and restore:
-                if currently < 50:
-                    time.sleep(max(0.2, (100 - currently) / max(restore, 1)))
+            if has_budget:
+                # The next page uses the same query and page size.
+                if requested is not None and available < requested:
+                    time.sleep((requested - available) / restore + 0.25)
+                elif requested is None and available < 50:
+                    time.sleep(max(0.2, (100 - available) / max(restore, 1)))
 
             if self.min_sleep > 0:
                 time.sleep(self.min_sleep)

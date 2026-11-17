@@ -1,13 +1,14 @@
-# delivery_name: Edit_Core_Patch_20261101_b87e42.zip / 1_2_edit_core.py
+# delivery_name: NRP_Edit_Core_Collection_Title_20261116_R01_7d3f91.zip / shopify_sync/1_2_edit_core.py
 # deployment_path: shopify_sync/1_2_edit_core.py
 # Full Edit__Core apply engine: core fields, product status, metafields, SKU/cost/prices, and media.
 # core.cost uses the shop default currency and supports SET/CLEAR; core.cost_currency is intentionally not read or written.
 # core.status supports SET with ACTIVE, DRAFT, or ARCHIVED.
+# core.title supports PRODUCT and COLLECTION using their respective update mutations.
 
 from __future__ import annotations
 
 MODULE_PATH = "shopify_sync.1_2_edit_core"
-MODULE_VERSION = "2026-11-01-edit-core-money-progress-atomic-v3-b87e42"
+MODULE_VERSION = "2026-11-16-edit-core-collection-title-v4-7d3f91"
 DEFAULT_JOB_NAME = "edit_core"
 
 import base64
@@ -102,7 +103,7 @@ PRODUCT_CORE_KEYS = {
     PRODUCT_IMAGES_FIELD_KEY,
 }
 VARIANT_CORE_KEYS = {"core.sku", "core.cost", "core.weight", "core.weight_unit", "core.price", "core.compare_at_price", VARIANT_IMAGE_FIELD_KEY}
-COLLECTION_CORE_KEYS = {"core.description", "core.seo_title", "core.seo_description"}
+COLLECTION_CORE_KEYS = {"core.title", "core.description", "core.seo_title", "core.seo_description"}
 PAGE_CORE_KEYS = {"core.seo_title", "core.seo_description"}
 PAGE_SEO_METAFIELD_MAP = {
     "core.seo_title": "title_tag",
@@ -177,6 +178,7 @@ mutation collectionUpdate($input: CollectionInput!) {
   collectionUpdate(input: $input) {
     collection {
       id
+      title
       descriptionHtml
       seo {
         title
@@ -1677,8 +1679,13 @@ def validate_row(entity_type: str, field_key: str, action: str) -> tuple[bool, s
         if act not in SUPPORTED_CORE_SCALAR_ACTIONS:
             return False, "action_not_supported"
 
+    elif fk == "core.title":
+        if et not in {"PRODUCT", "COLLECTION"}:
+            return False, "core_entity_mismatch"
+        if act not in SUPPORTED_CORE_SCALAR_ACTIONS:
+            return False, "action_not_supported"
+
     elif fk in {
-        "core.title",
         "core.product_type",
         "core.description_html",
         "core.vendor",
@@ -2430,6 +2437,7 @@ def build_core_plan(df_ready: pd.DataFrame, client: ShopifyClient) -> dict[str, 
         if owner_id not in collection_updates:
             collection_updates[owner_id] = {
                 "id": owner_id,
+                "title": None,
                 "descriptionHtml": None,
                 "seo_title_present": False,
                 "seo_title": None,
@@ -2476,7 +2484,11 @@ def build_core_plan(df_ready: pd.DataFrame, client: ShopifyClient) -> dict[str, 
 
         try:
             if fk == "core.title":
-                bucket = get_product_bucket(owner_id)
+                bucket = (
+                    get_collection_bucket(owner_id)
+                    if entity_type == "COLLECTION"
+                    else get_product_bucket(owner_id)
+                )
                 bucket["title"] = "" if action == "CLEAR" else desired
                 bucket["source_rows"].append(sheet_row)
                 bucket["field_keys"].append(fk)
@@ -2486,7 +2498,7 @@ def build_core_plan(df_ready: pd.DataFrame, client: ShopifyClient) -> dict[str, 
                     "owner_id": owner_id,
                     "field_key": fk,
                     "action": action,
-                    "plan_type": "product_core",
+                    "plan_type": "collection_core" if entity_type == "COLLECTION" else "product_core",
                     "value_preview": bucket["title"],
                 })
 
@@ -2868,6 +2880,9 @@ def build_core_plan(df_ready: pd.DataFrame, client: ShopifyClient) -> dict[str, 
 
     for owner_id, bucket in collection_updates.items():
         input_obj = {"id": owner_id}
+
+        if bucket["title"] is not None:
+            input_obj["title"] = bucket["title"]
 
         if bucket["descriptionHtml"] is not None:
             input_obj["descriptionHtml"] = bucket["descriptionHtml"]
