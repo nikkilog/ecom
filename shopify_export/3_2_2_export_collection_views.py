@@ -54,7 +54,7 @@ SCOPES = [
 ]
 
 MODULE_PATH = "shopify_export.3_2_2_export_collection_views"
-MODULE_VERSION = "2026-11-12-collection-sources-v1"
+MODULE_VERSION = "2026-11-17-collection-product-count-v1"
 DEFAULT_JOB_NAME = JOB_NAME
 
 def _clean_str(x: Any) -> str:
@@ -1664,6 +1664,7 @@ def build_collections_query(
     include_publication_status: bool,
     *,
     api_version: str = "2026-04",
+    include_product_count: bool = False,
 ) -> str:
     metafield_blocks = []
     for (namespace, key), alias in sorted(metafields.items()):
@@ -1684,6 +1685,7 @@ def build_collections_query(
     )
     fields = "\n        ".join(
         [COLLECTION_BASE_SELECTION, rule_selection]
+        + (["productsCount { count }"] if include_product_count else [])
         + metafield_blocks
         + ([publication_block] if publication_block else [])
     )
@@ -1709,10 +1711,14 @@ def fetch_all_collections(
     sleep_seconds: float,
     *,
     api_version: str = "2026-04",
+    include_product_count: bool = False,
 ) -> Tuple[List[Dict[str, Any]], int]:
     include_status = bool(publication_id)
     query = build_collections_query(
-        metafields, include_publication_status=include_status, api_version=api_version,
+        metafields,
+        include_publication_status=include_status,
+        api_version=api_version,
+        include_product_count=include_product_count,
     )
     page_size = min(max(int(page_size), 1), 250)
 
@@ -2511,6 +2517,10 @@ def run(
     )
     required_definitions = _expand_required_definitions(required_ids, effective_field_defs)
     metafield_aliases = _collect_metafields(required_definitions)
+    include_product_count = any(
+        definition.expr == "collection.productsCount.count"
+        for definition in required_definitions.values()
+    )
 
     client = ShopifyClient(
         shop_domain=runtime.shop_domain,
@@ -2560,6 +2570,7 @@ def run(
             sleep_every_n_calls=runtime.sleep_every_n_calls,
             sleep_seconds=runtime.sleep_seconds,
             api_version=runtime.api_version,
+            include_product_count=include_product_count,
         )
         records = build_collection_records(
             nodes=nodes,

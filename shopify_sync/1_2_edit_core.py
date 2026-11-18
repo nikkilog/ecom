@@ -1,4 +1,4 @@
-# delivery_name: NRP_Edit_Core_Collection_Title_20261116_R01_7d3f91.zip / shopify_sync/1_2_edit_core.py
+# delivery_name: NRP_Edit_Core_Tags_Batch_20261118_R01.zip / shopify_sync/1_2_edit_core.py
 # deployment_path: shopify_sync/1_2_edit_core.py
 # Full Edit__Core apply engine: core fields, product status, metafields, SKU/cost/prices, and media.
 # core.cost uses the shop default currency and supports SET/CLEAR; core.cost_currency is intentionally not read or written.
@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 MODULE_PATH = "shopify_sync.1_2_edit_core"
-MODULE_VERSION = "2026-11-16-edit-core-collection-title-v4-7d3f91"
+MODULE_VERSION = "2026-11-18-edit-core-tags-batch-v5-r01"
 DEFAULT_JOB_NAME = "edit_core"
 
 import base64
@@ -1180,6 +1180,15 @@ def update_existing_notebook_registry_row(
     }
 
 
+class _PartialGqlError(RuntimeError):
+    """Preserve successful sibling aliases when GraphQL returns partial data."""
+
+    def __init__(self, data: dict, errors: list):
+        super().__init__(f"GraphQL partial response: {errors}")
+        self.data = data
+        self.errors = errors
+
+
 class _RetryableGqlError(RuntimeError):
     def __init__(self, message, retry_after=None):
         super().__init__(message)
@@ -1262,6 +1271,8 @@ def gql(client: ShopifyClient, query: str, variables: Optional[dict] = None, ret
                     restore = float(throttle.get("restoreRate") or 0)
                     delay = max(0.0, (required - available) / restore) if restore > 0 else 0.0
                     raise _RetryableGqlError("THROTTLED（Shopify 限流）", delay)
+                if isinstance(data.get("data"), dict):
+                    raise _PartialGqlError(data["data"], errors)
                 raise RuntimeError(f"Shopify operation={label} | {errors}")
             if data.get("data") is None:
                 raise RuntimeError(f"Shopify operation={label} | response has no data (HTTP {r.status_code})")
@@ -2865,6 +2876,9 @@ def build_core_plan(df_ready: pd.DataFrame, client: ShopifyClient) -> dict[str, 
         if bucket["tags_mode"] in {"SET", "CLEAR"}:
             input_obj["tags"] = bucket["tags_value"]
 
+        if len(input_obj) == 1:
+            continue
+
         product_inputs.append(input_obj)
         product_meta_rows.append({
             "entity_type": "PRODUCT",
@@ -4396,6 +4410,116 @@ def fetch_product_tags(client: ShopifyClient, product_id: str) -> list[str]:
     return node.get("tags") or []
 
 
+def _build_tag_delta_mutation(rows: list[dict[str, Any]]) -> tuple[str, dict]:
+    """Use variables for all values, and unique aliases for per-product results."""
+    declarations = []
+    selections = []
+    variables = {}
+    for i, row in enumerate(rows):
+        operation = {"ADD": "tagsAdd", "REMOVE": "tagsRemove"}[row["mode"]]
+        declarations.extend([f"$id{i}: ID!", f"$tags{i}: [String!]!"])
+        variables[f"id{i}"] = row["owner_id"]
+        variables[f"tags{i}"] = row["tags"]
+        selections.append(
+            f"t{i}: {operation}(id: $id{i}, tags: $tags{i}) "
+            "{ node { id } userErrors { field message } }"
+        )
+    return (
+        "mutation ProductTagDeltas(" + ", ".join(declarations) + ") {\n"
+        + "\n".join(selections) + "\n}",
+        variables,
+    )
+
+
+def apply_product_tag_delta_batches(
+    client: ShopifyClient,
+    tag_delta_rows: list[dict[str, Any]],
+    set_batch_size: int,
+) -> dict[str, Any]:
+    """Write tag deltas directly; preserve successful aliases in partial responses.
+
+    Retry of ADD/REMOVE is idempotent for this plan (one mode per product).
+    The existing GraphQL transport retains visible transient/throttle retries.
+    A maximum of 25 mutation aliases bounds the requested query cost.
+    """
+    size = max(1, min(int(set_batch_size or 1), 25))
+    total = len(tag_delta_rows)
+    batches = (total + size - 1) // size
+    ok_count = 0
+    failures = []
+    started = time.perf_counter()
+    print(f"=== Applying tagsAdd/tagsRemove === total={total}, batches={batches}, "
+          f"batch_size={size} | one HTTP request per nonempty batch", flush=True)
+
+    def fail(row, reason, message):
+        failures.append({
+            "entity_type": "PRODUCT",
+            "owner_id": row.get("owner_id", ""),
+            "field_key": "core.tags",
+            "error_reason": reason,
+            "message": f"sheet_rows={row.get('sheet_rows', [])} | {message}",
+        })
+
+    for batch_no, (offset, original_rows) in enumerate(_chunk_list(tag_delta_rows, size), 1):
+        batch_started = time.perf_counter()
+        before_ok, before_fail = ok_count, len(failures)
+        rows = []
+        for row in original_rows:
+            try:
+                if row.get("mode") not in {"ADD", "REMOVE"}:
+                    raise ValueError("Tag delta mode must be ADD or REMOVE")
+                tags = list(dict.fromkeys(_norm_str(t) for t in row.get("tags", []) if _norm_str(t)))
+                if len(tags) > 250:
+                    raise ValueError("A tag delta accepts at most 250 distinct tags per product")
+                if not tags:
+                    ok_count += 1  # Empty delta: no write required.
+                    continue
+                rows.append({**row, "tags": tags})
+            except Exception as exc:
+                fail(row, "product_tags_delta_invalid", str(exc))
+
+        if rows:
+            query, variables = _build_tag_delta_mutation(rows)
+            print(f"[tags apply] batch={batch_no}/{batches} sending | products={len(rows)}", flush=True)
+            try:
+                errors = []
+                try:
+                    data = gql(client, query, variables)
+                except _PartialGqlError as exc:
+                    data, errors = exc.data, exc.errors
+                # Errors without an alias path cannot safely be assigned to one product.
+                unscoped = [e for e in errors if not e.get("path")]
+                for i, row in enumerate(rows):
+                    alias = f"t{i}"
+                    alias_errors = unscoped + [e for e in errors if (e.get("path") or [None])[0] == alias]
+                    payload = data.get(alias)
+                    if alias_errors:
+                        fail(row, "product_tags_delta_graphql_error", json.dumps(alias_errors, ensure_ascii=False))
+                    elif not isinstance(payload, dict):
+                        fail(row, "product_tags_delta_missing_result", f"Missing or null payload: {alias}")
+                    elif payload.get("userErrors"):
+                        fail(row, "product_tags_delta_error", json.dumps(payload["userErrors"], ensure_ascii=False))
+                    elif (payload.get("node") or {}).get("id") != row["owner_id"]:
+                        fail(row, "product_tags_delta_missing_node", f"Missing or mismatched product ID: {alias}")
+                    else:
+                        ok_count += 1
+            except Exception as exc:
+                for row in rows:
+                    fail(row, "product_tags_delta_exception", str(exc))
+
+        done = offset + len(original_rows)
+        elapsed = time.perf_counter() - started
+        eta = elapsed / done * (total - done) if done else 0
+        print(f"[tags apply] batch={batch_no}/{batches} complete | products={done}/{total} | "
+              f"batch_ok={ok_count - before_ok} | batch_fail={len(failures) - before_fail} | "
+              f"ok={ok_count} | fail={len(failures)} | "
+              f"batch_elapsed={time.perf_counter() - batch_started:.1f}s | "
+              f"elapsed={elapsed:.1f}s | eta≈{eta:.0f}s", flush=True)
+
+    print(f"=== tagsAdd/tagsRemove done === total={total}, ok={ok_count}, fail={len(failures)}", flush=True)
+    return {"ok_count": ok_count, "fail_count": len(failures), "detail_fail_rows": failures}
+
+
 def apply_product_core_plan(
     client: ShopifyClient,
     product_inputs: list[dict[str, Any]],
@@ -4403,119 +4527,54 @@ def apply_product_core_plan(
     tag_delta_rows: list[dict[str, Any]],
     set_batch_size: int,
 ) -> dict[str, Any]:
-    ops = []
-
-    for inp, meta in zip(product_inputs, product_meta_rows):
-        ops.append({
-            "op_kind": "product_update",
-            "input": inp,
-            "meta": meta,
-        })
-
-    for row in tag_delta_rows:
-        ops.append({
-            "op_kind": "product_tags_delta",
-            "row": row,
-            "meta": {
-                "entity_type": "PRODUCT",
-                "owner_id": row["owner_id"],
-                "field_key": "core.tags",
-                "sheet_rows": row.get("sheet_rows", []),
-            },
-        })
-
+    # Defensive filter also protects callers that pass older ID-only plans.
+    ops = [(inp, meta) for inp, meta in zip(product_inputs, product_meta_rows) if len(inp) > 1]
+    size = max(1, int(set_batch_size or 1))
     total = len(ops)
-    total_batches = (total + set_batch_size - 1) // set_batch_size if total else 0
-
-    print(f"=== Applying productUpdate === total={total}, batches={total_batches}, batch_size={set_batch_size}")
-
-    if total == 0:
-        print(f"=== productUpdate done === total=0, ok=0, fail=0")
-        return {"ok_count": 0, "fail_count": 0, "detail_fail_rows": []}
-
+    batches = (total + size - 1) // size
     ok_count = 0
-    fail_count = 0
-    detail_fail_rows = []
-
-    for batch_no, (start_idx, batch_ops) in enumerate(_chunk_list(ops, set_batch_size), start=1):
-        batch_ok = 0
-        batch_fail = 0
-
-        for op in batch_ops:
+    failures = []
+    print(f"=== Applying productUpdate === total={total}, batches={batches}, "
+          f"progress_group_size={size} | scalar fields / tags SET/CLEAR", flush=True)
+    for batch_no, (_, batch) in enumerate(_chunk_list(ops, size), 1):
+        batch_ok, before_fail = 0, len(failures)
+        for inp, meta in batch:
             try:
-                if op["op_kind"] == "product_update":
-                    inp = op["input"]
-                    meta = op["meta"]
-
-                    data = gql(client, M_PRODUCT_UPDATE, {"input": inp})
-                    errs = (data.get("productUpdate") or {}).get("userErrors") or []
-                    if errs:
-                        batch_fail += 1
-                        detail_fail_rows.append({
-                            "entity_type": meta.get("entity_type", ""),
-                            "owner_id": meta.get("owner_id", ""),
-                            "field_key": meta.get("field_key", ""),
-                            "error_reason": "product_update_error",
-                            "message": f"sheet_rows={meta.get('sheet_rows')} | msg={errs[0].get('message', '')} | field={errs[0].get('field')}",
-                        })
-                    else:
-                        batch_ok += 1
-
-                elif op["op_kind"] == "product_tags_delta":
-                    row = op["row"]
-
-                    current_tags = fetch_product_tags(client, row["owner_id"])
-                    cur_set = {t.strip() for t in current_tags if _norm_str(t)}
-                    delta = {t.strip() for t in row["tags"] if _norm_str(t)}
-
-                    if row["mode"] == "ADD":
-                        final_tags = sorted(cur_set | delta)
-                    else:
-                        final_tags = sorted(cur_set - delta)
-
-                    data = gql(client, M_PRODUCT_UPDATE, {"input": {"id": row["owner_id"], "tags": final_tags}})
-                    errs = (data.get("productUpdate") or {}).get("userErrors") or []
-                    if errs:
-                        batch_fail += 1
-                        detail_fail_rows.append({
-                            "entity_type": "PRODUCT",
-                            "owner_id": row["owner_id"],
-                            "field_key": "core.tags",
-                            "error_reason": "product_tags_delta_error",
-                            "message": f"sheet_rows={row.get('sheet_rows')} | msg={errs[0].get('message', '')} | field={errs[0].get('field')}",
-                        })
-                    else:
-                        batch_ok += 1
-
-            except Exception as e:
-                batch_fail += 1
-                meta = op["meta"]
-                detail_fail_rows.append({
+                data = gql(client, M_PRODUCT_UPDATE, {"input": inp})
+                payload = data.get("productUpdate")
+                if not isinstance(payload, dict):
+                    raise RuntimeError("Missing productUpdate payload")
+                errors = payload.get("userErrors") or []
+                if errors:
+                    failures.append({
+                        "entity_type": meta.get("entity_type", ""),
+                        "owner_id": meta.get("owner_id", ""),
+                        "field_key": meta.get("field_key", ""),
+                        "error_reason": "product_update_error",
+                        "message": f"sheet_rows={meta.get('sheet_rows')} | errors={errors}",
+                    })
+                else:
+                    batch_ok += 1
+            except Exception as exc:
+                failures.append({
                     "entity_type": meta.get("entity_type", ""),
                     "owner_id": meta.get("owner_id", ""),
                     "field_key": meta.get("field_key", ""),
-                    "error_reason": (
-                        "product_tags_delta_exception"
-                        if op["op_kind"] == "product_tags_delta"
-                        else "product_update_exception"
-                    ),
-                    "message": f"sheet_rows={meta.get('sheet_rows')} | exception={e}",
+                    "error_reason": "product_update_exception",
+                    "message": f"sheet_rows={meta.get('sheet_rows')} | exception={exc}",
                 })
-
         ok_count += batch_ok
-        fail_count += batch_fail
+        print(f"[productUpdate] group={batch_no}/{batches} | ok={batch_ok} | "
+              f"fail={len(failures) - before_fail}", flush=True)
+    print(f"=== productUpdate done === total={total}, ok={ok_count}, fail={len(failures)}", flush=True)
 
-        print(f"Batch {batch_no}/{total_batches}: {len(batch_ops)} items ... ", end="", flush=True)
-        if batch_fail == 0:
-            print("OK", flush=True)
-        elif batch_ok == 0:
-            print(f"FAILED (fail={batch_fail})", flush=True)
-        else:
-            print(f"PARTIAL_FAIL (ok={batch_ok}, fail={batch_fail})", flush=True)
+    tag_result = apply_product_tag_delta_batches(client, tag_delta_rows, set_batch_size)
+    return {
+        "ok_count": ok_count + tag_result["ok_count"],
+        "fail_count": len(failures) + tag_result["fail_count"],
+        "detail_fail_rows": failures + tag_result["detail_fail_rows"],
+    }
 
-    print(f"=== productUpdate done === total={total}, ok={ok_count}, fail={fail_count}")
-    return {"ok_count": ok_count, "fail_count": fail_count, "detail_fail_rows": detail_fail_rows}
-    
 
 
 def apply_collection_core_plan(
@@ -5110,6 +5169,7 @@ def run(
     print(
         f"[prepare 5/5] plans built | metafield={len(meta_plan['set_inputs'])} | "
         f"product_core={len(core_plan['product_inputs'])} | "
+        f"tag_delta={len(core_plan['tag_delta_rows'])} | "
         f"collection_core={len(core_plan['collection_inputs'])} | "
         f"page_seo={len(core_plan['page_seo_inputs'])} | "
         f"variant_core={len(core_plan['variant_inputs'])} | "

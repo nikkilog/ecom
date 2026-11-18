@@ -52,7 +52,7 @@ DEFAULT_MF_OWNER_TYPES = ["PRODUCT", "PRODUCTVARIANT", "COLLECTION", "PAGE", "OR
 DEFAULT_PAGE_SIZE = 250
 
 MODULE_PATH = "shopify_ops.config_fields"
-MODULE_VERSION = "2026-08-08-openai-feed-source-fields-v1"
+MODULE_VERSION = "2026-11-17-collection-product-count-v1"
 DEFAULT_JOB_NAME = "config_fields"
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -83,6 +83,15 @@ CORE_FIXED = [{'display_name': 'Collection GID',
   'expr': 'collection.image.url',
   'field_type': 'RAW',
   'data_type': 'string',
+  'source_type': 'CORE',
+  'namespace': '',
+  'key': ''},
+ {'display_name': 'Product Count',
+  'entity_type': 'COLLECTION',
+  'field_key': 'core.product_count',
+  'expr': 'collection.productsCount.count',
+  'field_type': 'RAW',
+  'data_type': 'number',
   'source_type': 'CORE',
   'namespace': '',
   'key': ''},
@@ -1296,6 +1305,15 @@ CORE_FIXED = [{'display_name': 'Collection GID',
   'entity_type': 'ORDER',
   'field_key': 'core.email',
   'expr': 'order.email',
+  'field_type': 'RAW',
+  'data_type': 'string',
+  'source_type': 'CORE',
+  'namespace': '',
+  'key': ''},
+ {'display_name': 'Client IP',
+  'entity_type': 'ORDER',
+  'field_key': 'core.client_ip',
+  'expr': 'order.clientIp',
   'field_type': 'RAW',
   'data_type': 'string',
   'source_type': 'CORE',
