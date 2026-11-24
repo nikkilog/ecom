@@ -65,7 +65,7 @@ SCOPES = [
 
 FIELD_DEF: Dict[str, Dict[str, Any]] = {}
 
-EXPORT_IDX_TABLES_PATCH_VERSION = "2026-11-09-shopify-throttle-retry-r01"
+EXPORT_IDX_TABLES_PATCH_VERSION = "2026-11-19-product-page-template-v1"
 MODULE_PATH = "shopify_export.3_1_1_export_product_idx_tables"
 MODULE_VERSION = EXPORT_IDX_TABLES_PATCH_VERSION
 DEFAULT_JOB_NAME = "export_product_idx_tables"
@@ -768,7 +768,7 @@ def write_df(ws, df: pd.DataFrame, mode: str = "REPLACE"):
         _with_sheets_retry(ws.clear, action=f"clear:{ws.title}")
         if df is None or df.empty:
             _with_sheets_retry(
-                lambda: ws.update(range_name="A1", values=[[""]]),
+                lambda: ws.update(range_name="A1", values=[list(df.columns) if df is not None and len(df.columns) else [""]]),
                 action=f"update_empty:{ws.title}",
             )
             return
@@ -992,6 +992,62 @@ def build_field_def_map(cfg_fields_df: pd.DataFrame, cfg_export_df: Optional[pd.
     return out
 
 
+def ensure_template_export_config(gc, config_sheet_url, cfg_df, cfg_fields_df,
+                                  worksheet_title="Cfg__ExportTabFields", *,
+                                  include_products=True, include_pages=True):
+    """Append missing template export rows; preserve existing rows and seq.
+
+    New rows are stored in Cfg__ExportTabFields, so subsequent runs still use
+    the ordinary configured field selection and column order. No edit queue
+    or Cfg__ExportTabs entries are created.
+    """
+    definitions = [
+        ("IDX__PRODUCTS", "PRODUCT", "core.template_suffix", "product.templateSuffix", "Product Theme Template"),
+        ("IDX__PAGES", "PAGE", "core.gid", "page.id", "Page GID"),
+        ("IDX__PAGES", "PAGE", "core.handle", "page.handle", "Page Handle"),
+        ("IDX__PAGES", "PAGE", "core.title", "page.title", "Page Name"),
+        ("IDX__PAGES", "PAGE", "core.template_suffix", "page.templateSuffix", "Page Theme Template"),
+    ]
+    required = ["view_id", "field_id", "seq", "field_type", "entity_type", "field_key", "expr"]
+    missing = [c for c in required if c not in cfg_df.columns]
+    if missing:
+        raise ValueError(f"Cfg__ExportTabFields missing columns: {missing}")
+    pending = []
+    for view, entity, key, expr, label in definitions:
+        if (entity == "PRODUCT" and not include_products) or (entity == "PAGE" and not include_pages):
+            continue
+        if entity == "PRODUCT" and not cfg_df["view_id"].astype(str).str.strip().eq(view).any():
+            raise ValueError("Existing IDX__PRODUCTS view is required; keep your current product configuration.")
+        fid = f"{entity}|{key}"
+        rows = cfg_df[cfg_df["view_id"].astype(str).str.strip().eq(view)]
+        present = rows["field_id"].astype(str).str.strip().eq(fid) | (
+            rows["entity_type"].astype(str).str.strip().eq(entity) &
+            rows["field_key"].astype(str).str.strip().eq(key))
+        if present.any():
+            continue
+        registered = cfg_fields_df[
+            cfg_fields_df["entity_type"].astype(str).str.strip().eq(entity) &
+            cfg_fields_df["field_key"].astype(str).str.strip().eq(key)]
+        if registered.empty:
+            raise ValueError(f"Run updated Cfg__Fields first: missing {fid}")
+        definition = registered.iloc[0].to_dict()
+        seq = max([_to_int(x, 0) for x in rows["seq"]] + [0]) + 1
+        payload = {c: definition.get(c, "") for c in cfg_df.columns}
+        payload.update(view_id=view, field_id=fid, entity_type=entity, field_key=key,
+                       expr=expr, field_type="RAW", data_type="string", seq=seq,
+                       alias=label, display_name=label, required="FALSE")
+        row = {c: payload.get(c, "") for c in cfg_df.columns}
+        pending.append([row[c] for c in cfg_df.columns])
+        cfg_df = pd.concat([cfg_df, pd.DataFrame([row])], ignore_index=True)
+    if pending:
+        ws = open_ws(gc, config_sheet_url, worksheet_title)
+        # An append with an ambiguous response is not automatically retried.
+        # Re-running reloads config and skips rows already present.
+        ws.append_rows(pending, value_input_option="RAW", insert_data_option="INSERT_ROWS")
+        print(f"Template export configuration: appended {len(pending)} row(s).")
+    return cfg_df
+
+
 def get_view_cfg(cfg_df: pd.DataFrame, view_id: str) -> pd.DataFrame:
     out = cfg_df[cfg_df["view_id"].astype(str).str.strip() == view_id].copy()
     if out.empty:
@@ -1135,6 +1191,7 @@ def strip_entity_prefix(expr: str, entity_type: str) -> str:
     pref = {
         "PRODUCT": "product.",
         "VARIANT": "variant.",
+        "PAGE": "page.",
     }.get(entity_type, "")
 
     s = _clean_str(expr)
@@ -1580,6 +1637,34 @@ query Products($first:Int!, $after:String) {{
     return out
 
 
+def fetch_all_pages(client: ShopifyClient, page_size: int, plan: Dict[str, Any], debug_every: int = 5) -> List[dict]:
+    sel = plan["gql_selections"]
+    query = f"""
+query Pages($first:Int!, $after:String) {{
+  pages(first:$first, after:$after) {{
+    pageInfo {{ hasNextPage endCursor }}
+    nodes {{ {sel} }}
+  }}
+}}
+""".strip()
+    out = []
+    after = None
+    page = 0
+    while True:
+        page += 1
+        box = client.gql(query, {"first": page_size, "after": after})["pages"]
+        out.extend(box.get("nodes") or [])
+        if page % max(1, debug_every) == 0:
+            print(f"Pages pages={page} rows={len(out)}")
+        info = box["pageInfo"]
+        if not info["hasNextPage"]:
+            return out
+        cursor = info["endCursor"]
+        if not cursor or cursor == after:
+            raise RuntimeError("Pages pagination returned a missing or repeated cursor.")
+        after = cursor
+
+
 def fetch_all_variants(client: ShopifyClient, page_size: int, plan: Dict[str, Any], debug_every: int = 5) -> List[dict]:
     sel = plan["gql_selections"]
     q = f"""
@@ -1641,6 +1726,9 @@ def node_to_row(node: dict, plan: Dict[str, Any]) -> Dict[str, Any]:
         fdef = FIELD_DEF.get(str(fid), {}) or {}
         fk = _clean_str(fdef.get("field_key", ""))
         dt = _clean_str(fdef.get("data_type", "")).lower()
+
+        if fk == "core.template_suffix":
+            row[fid] = _clean_str(row.get(fid))
 
         if fk == "core.tags":
             row[fid] = tags_to_human(row.get(fid, ""))
@@ -1802,6 +1890,9 @@ def run(
     debug_every: int = 5,
     exclude_archived: bool = True,
     only_first_row_synced_at: bool = True,
+    export_idx_pages: bool = False,
+    out_tab_idx_pages: str = "IDX__Pages",
+    register_template_export_fields: bool = False,
 ) -> Dict[str, Any]:
     """
     返回：
@@ -1833,6 +1924,12 @@ def run(
 
     cfg_fields_df = load_cfg_fields(gc, config_sheet_url, worksheet_title="Cfg__Fields")
     cfg_df = load_export_tab_fields(gc, config_sheet_url, worksheet_title=cfg_export_tab_fields_ws)
+    if register_template_export_fields:
+        cfg_df = ensure_template_export_config(
+            gc, config_sheet_url, cfg_df, cfg_fields_df,
+            worksheet_title=cfg_export_tab_fields_ws,
+            include_products=export_idx_products, include_pages=export_idx_pages,
+        )
     FIELD_DEF = build_field_def_map(cfg_fields_df, cfg_df)
 
     def get_effective_mode(default_mode: str, override: str) -> str:
@@ -1847,6 +1944,8 @@ def run(
         "out_sheet_url": out_sheet_url,
         "products_rows": 0,
         "variants_rows": 0,
+        "pages_rows": 0,
+        "pages_error": "",
         "products_filtered_archived": 0,
         "variants_filtered_archived": 0,
     }
@@ -1908,6 +2007,31 @@ def run(
         result["variants_rows"] = len(df_v)
         result["variants_filtered_archived"] = removed_v
         print(f"✅ IDX__Variants exported: rows={len(df_v)} cols={len(df_v.columns)} mode={mode_v} filtered_archived={removed_v}")
+
+
+    # Pages use the same export_product spreadsheet route as the other IDX tabs.
+    # A page scope/query failure is reported without losing completed products.
+    if export_idx_pages:
+        try:
+            view_page = get_view_cfg(cfg_df, "IDX__PAGES")
+            fetch_page = make_fetch_df(view_page, expand_calc_dependencies(view_page))
+            plan_page = build_plan(fetch_page, "PAGE")
+            nodes_page = fetch_all_pages(client, page_size, plan_page, debug_every=debug_every)
+            if nodes_page:
+                df_page, _ = build_export_df_filtered(
+                    "PAGE", view_page, fetch_page, nodes_page, "",
+                    exclude_archived=False,
+                    only_first_row_synced_at=only_first_row_synced_at,
+                )
+            else:
+                df_page = pd.DataFrame(columns=[_clean_str(x) for x in view_page["field_id"] if _clean_str(x)])
+            ws_page = ensure_ws(gc, out_sheet_url, out_tab_idx_pages)
+            write_df(ws_page, df_page, get_effective_mode(write_mode, ""))
+            result["pages_rows"] = len(df_page)
+            print(f"✅ IDX__Pages exported: rows={len(df_page)} cols={len(df_page.columns)}")
+        except Exception as exc:
+            result["pages_error"] = str(exc)
+            print(f"WARNING | IDX__Pages failed; completed exports retained: {exc}")
 
     print(f"✅ export_idx_tables done. patch_version={EXPORT_IDX_TABLES_PATCH_VERSION}")
     return result

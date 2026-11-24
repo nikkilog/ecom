@@ -52,7 +52,7 @@ DEFAULT_MF_OWNER_TYPES = ["PRODUCT", "PRODUCTVARIANT", "COLLECTION", "PAGE", "OR
 DEFAULT_PAGE_SIZE = 250
 
 MODULE_PATH = "shopify_ops.config_fields"
-MODULE_VERSION = "2026-11-17-collection-product-count-v1"
+MODULE_VERSION = "2026-11-19-product-page-template-v1"
 DEFAULT_JOB_NAME = "config_fields"
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -329,6 +329,7 @@ CORE_FIXED = [{'display_name': 'Collection GID',
   'source_type': 'CORE',
   'namespace': '',
   'key': ''},
+ {'display_name': 'Page Theme Template', 'entity_type': 'PAGE', 'field_key': 'core.template_suffix', 'expr': 'page.templateSuffix', 'field_type': 'RAW', 'data_type': 'string', 'source_type': 'CORE', 'namespace': '', 'key': ''},
  {'display_name': 'Page Name',
   'entity_type': 'PAGE',
   'field_key': 'core.title',
@@ -581,6 +582,7 @@ CORE_FIXED = [{'display_name': 'Collection GID',
   'source_type': 'CORE',
   'namespace': '',
   'key': ''},
+ {'display_name': 'Product Theme Template', 'entity_type': 'PRODUCT', 'field_key': 'core.template_suffix', 'expr': 'product.templateSuffix', 'field_type': 'RAW', 'data_type': 'string', 'source_type': 'CORE', 'namespace': '', 'key': ''},
  {'display_name': 'Product Title',
   'entity_type': 'PRODUCT',
   'field_key': 'core.title',
