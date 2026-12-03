@@ -70,7 +70,7 @@ SCOPES = [
 ]
 
 MODULE_PATH = "shopify_export.3_1_2_export_product_values_long"
-MODULE_VERSION = "2026-08-25-local-snapshot-chunked-sheets-v1"
+MODULE_VERSION = "2026-12-03-shopify-throttle-retry-v1"
 DEFAULT_JOB_NAME = "export_product_values_long"
 DEFAULT_SHEETS_WRITE_CHUNK_ROWS = 500
 DEFAULT_SHEETS_WRITE_MAX_ATTEMPTS = 6
@@ -683,28 +683,64 @@ class ShopifyClient:
 
     def gql(self, query: str, variables: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         payload = {"query": query, "variables": variables or {}}
-        resp = self.session.post(self.url, json=payload, timeout=self.timeout)
-        try:
-            data = resp.json()
-        except Exception:
-            raise RuntimeError(f"Shopify GraphQL non-json response: status={resp.status_code}")
+        for attempt in range(self.max_retries + 1):
+            resp = self.session.post(self.url, json=payload, timeout=self.timeout)
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise RuntimeError(f"Shopify GraphQL non-json response: status={resp.status_code}") from exc
 
-        if resp.status_code >= 400:
-            raise RuntimeError(f"Shopify GraphQL HTTP {resp.status_code}: {data}")
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Shopify GraphQL HTTP {resp.status_code}: {data}")
 
-        if data.get("errors"):
-            raise RuntimeError(f"Shopify GraphQL errors: {data['errors']}")
+            cost = (data.get("extensions") or {}).get("cost") or {}
+            throttle = cost.get("throttleStatus") or {}
+            avail = throttle.get("currentlyAvailable")
+            restore = throttle.get("restoreRate")
+            errors = data.get("errors")
+            if errors:
+                # The HTTP adapter handles 429. GraphQL can also report throttling in HTTP 200.
+                if not all((error.get("extensions") or {}).get("code") == "THROTTLED" for error in errors):
+                    raise RuntimeError(f"Shopify GraphQL errors: {errors}")
 
-        out = data.get("data") or {}
-        ext = data.get("extensions") or {}
-        throttle = ((ext.get("cost") or {}).get("throttleStatus") or {})
-        avail = throttle.get("currentlyAvailable")
-        restore = throttle.get("restoreRate")
-        if isinstance(avail, (int, float)) and isinstance(restore, (int, float)):
-            if avail < 100:
+                requested = cost.get("requestedQueryCost")
+                maximum = throttle.get("maximumAvailable")
+                if (
+                    isinstance(requested, (int, float))
+                    and isinstance(maximum, (int, float))
+                    and 0 < maximum < requested
+                ):
+                    raise RuntimeError(
+                        f"Shopify GraphQL query needs {requested} points but the rate limit capacity is "
+                        f"{maximum}. Reduce the query batch size."
+                    )
+                if attempt == self.max_retries:
+                    raise RuntimeError(
+                        f"Shopify GraphQL still THROTTLED after {attempt + 1} attempts "
+                        f"(requested={requested}, available={avail}, restore_rate={restore})."
+                    )
+
+                delay = min(30.0, self.backoff_factor * 2 ** attempt)
+                if (
+                    isinstance(requested, (int, float))
+                    and isinstance(avail, (int, float))
+                    and isinstance(restore, (int, float))
+                    and requested > avail
+                    and restore > 0
+                ):
+                    delay = max(0.8, (requested - avail) / restore)
+                delay += random.uniform(0.1, 0.4)
+                print(
+                    f"[Shopify retry] THROTTLED | retry={attempt + 1}/{self.max_retries} | "
+                    f"requested={requested} | available={avail} | sleep={delay:.1f}s"
+                )
+                time.sleep(delay)
+                continue
+
+            if isinstance(avail, (int, float)) and avail < 100 and isinstance(restore, (int, float)):
                 sleep_s = max(0.8, min(3.0, (100 - avail) / max(restore, 1)))
                 time.sleep(sleep_s)
-        return out
+            return data.get("data") or {}
 
 
 def build_gspread_client_from_b64(sa_b64: str) -> gspread.Client:

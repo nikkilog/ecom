@@ -1,4 +1,4 @@
-# delivery_name: NRP_Edit_Core_Tags_Batch_20261118_R01.zip / shopify_sync/1_2_edit_core.py
+# delivery_name: Edit_Core_AllFields_Batch_20261203_R01.zip / shopify_sync/1_2_edit_core.py
 # deployment_path: shopify_sync/1_2_edit_core.py
 # Full Edit__Core apply engine: core fields, product status, metafields, SKU/cost/prices, and media.
 # core.cost uses the shop default currency and supports SET/CLEAR; core.cost_currency is intentionally not read or written.
@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 MODULE_PATH = "shopify_sync.1_2_edit_core"
-MODULE_VERSION = "2026-11-18-edit-core-tags-batch-v5-r01"
+MODULE_VERSION = "2026-12-03-edit-core-all-fields-batch-r01"
 DEFAULT_JOB_NAME = "edit_core"
 
 import base64
@@ -28,6 +28,7 @@ import time
 from urllib.parse import unquote, urlsplit
 from collections import defaultdict
 from dataclasses import dataclass
+from string import Template
 from typing import Any, Dict, List, Optional, Tuple
 
 import gspread
@@ -110,30 +111,6 @@ PAGE_SEO_METAFIELD_MAP = {
     "core.seo_description": "description_tag",
 }
 
-Q_PRODUCT_BY_HANDLE = """
-query($handle: String!) {
-  productByHandle(handle: $handle) { id handle title }
-}
-"""
-
-Q_COLLECTION_BY_HANDLE = """
-query($handle: String!) {
-  collectionByHandle(handle: $handle) { id handle title }
-}
-"""
-
-Q_PAGES_BY_QUERY = """
-query($q: String!, $first: Int!) {
-  pages(first: $first, query: $q) { edges { node { id handle title } } }
-}
-"""
-
-Q_VARIANTS_BY_QUERY = """
-query($q: String!, $first: Int!) {
-  productVariants(first: $first, query: $q) { edges { node { id sku } } }
-}
-"""
-
 Q_NODES_EXIST = """
 query($ids: [ID!]!) {
   nodes(ids: $ids) { id }
@@ -143,52 +120,8 @@ query($ids: [ID!]!) {
 M_METAFIELDS_SET = """
 mutation setMf($metafields: [MetafieldsSetInput!]!) {
   metafieldsSet(metafields: $metafields) {
-    metafields { id namespace key type value }
+    metafields { id }
     userErrors { field message code }
-  }
-}
-"""
-
-M_PRODUCT_UPDATE = """
-mutation productUpdate($input: ProductInput!) {
-  productUpdate(input: $input) {
-    product {
-      id
-      title
-      productType
-      status
-      vendor
-      tags
-      descriptionHtml
-      seo {
-        title
-        description
-      }
-    }
-    userErrors {
-      field
-      message
-    }
-  }
-}
-"""
-
-M_COLLECTION_UPDATE = """
-mutation collectionUpdate($input: CollectionInput!) {
-  collectionUpdate(input: $input) {
-    collection {
-      id
-      title
-      descriptionHtml
-      seo {
-        title
-        description
-      }
-    }
-    userErrors {
-      field
-      message
-    }
   }
 }
 """
@@ -222,177 +155,17 @@ query($ids: [ID!]!) {
 }
 """
 
-M_PRODUCT_VARIANTS_BULK_UPDATE = """
-mutation productVariantsBulkUpdate(
-  $productId: ID!,
-  $variants: [ProductVariantsBulkInput!]!,
-  $allowPartialUpdates: Boolean
-) {
-  productVariantsBulkUpdate(
-    productId: $productId,
-    variants: $variants,
-    allowPartialUpdates: $allowPartialUpdates
-  ) {
-    product {
+PRODUCT_MEDIA_SELECTION = """
+  id
+  media(first: $first, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
       id
-    }
-    productVariants {
-      id
-      sku
-      price
-      compareAtPrice
-      inventoryItem {
-        id
-        measurement {
-          weight {
-            unit
-            value
-          }
-        }
-      }
-    }
-    userErrors {
-      field
-      message
+      mediaContentType
+      preview { status image { url } }
+      ... on MediaImage { image { url } }
     }
   }
-}
-"""
-
-
-Q_PRODUCT_MEDIA_PAGE = """
-query productMediaPage($id: ID!, $first: Int!, $after: String) {
-  product(id: $id) {
-    id
-    media(first: $first, after: $after) {
-      pageInfo {
-        hasNextPage
-        endCursor
-      }
-      nodes {
-        id
-        alt
-        mediaContentType
-        preview {
-          status
-          image {
-            url
-          }
-        }
-        ... on MediaImage {
-          image {
-            url
-          }
-        }
-      }
-    }
-  }
-}
-"""
-
-M_PRODUCT_ADD_MEDIA = """
-mutation productAddMedia($product: ProductUpdateInput!, $media: [CreateMediaInput!]) {
-  productUpdate(product: $product, media: $media) {
-    product {
-      id
-      media(first: 250) {
-        nodes {
-          id
-          alt
-          mediaContentType
-          preview {
-            status
-            image {
-              url
-            }
-          }
-          ... on MediaImage {
-            image {
-              url
-            }
-          }
-        }
-      }
-    }
-    userErrors {
-      field
-      message
-    }
-  }
-}
-"""
-
-M_PRODUCT_REORDER_MEDIA = """
-mutation productReorderMedia($id: ID!, $moves: [MoveInput!]!) {
-  productReorderMedia(id: $id, moves: $moves) {
-    job {
-      id
-      done
-    }
-    mediaUserErrors {
-      field
-      message
-      code
-    }
-    userErrors {
-      field
-      message
-    }
-  }
-}
-"""
-
-Q_JOB_STATUS = """
-query jobStatus($id: ID!) {
-  node(id: $id) {
-    ... on Job {
-      id
-      done
-    }
-  }
-}
-"""
-
-M_VARIANT_APPEND_MEDIA = """
-mutation productVariantAppendMedia(
-  $productId: ID!,
-  $variantMedia: [ProductVariantAppendMediaInput!]!
-) {
-  productVariantAppendMedia(productId: $productId, variantMedia: $variantMedia) {
-    product {
-      id
-    }
-    productVariants {
-      id
-    }
-    userErrors {
-      field
-      message
-      code
-    }
-  }
-}
-"""
-
-M_VARIANT_DETACH_MEDIA = """
-mutation productVariantDetachMedia(
-  $productId: ID!,
-  $variantMedia: [ProductVariantDetachMediaInput!]!
-) {
-  productVariantDetachMedia(productId: $productId, variantMedia: $variantMedia) {
-    product {
-      id
-    }
-    productVariants {
-      id
-    }
-    userErrors {
-      field
-      message
-      code
-    }
-  }
-}
 """
 
 
@@ -1237,7 +1010,14 @@ def _batch_done(label: str, number: int, batches: int, done: int, total: int,
           f"elapsed={elapsed:.1f}s | eta≈{eta:.0f}s", flush=True)
 
 
-def gql(client: ShopifyClient, query: str, variables: Optional[dict] = None, retries: int = 6) -> dict:
+def gql(
+    client: ShopifyClient,
+    query: str,
+    variables: Optional[dict] = None,
+    retries: int = 6,
+    *,
+    retry_ambiguous: bool = True,
+) -> dict:
     """Retry transient errors visibly; schema errors fail immediately."""
     payload = {"query": query, "variables": variables or {}}
     label = _gql_operation_label(query)
@@ -1252,6 +1032,8 @@ def gql(client: ShopifyClient, query: str, variables: Optional[dict] = None, ret
                 data = r.json()
             except Exception:
                 data = {}
+            if r.status_code >= 500 and not retry_ambiguous:
+                raise RuntimeError(f"Shopify operation={label} | HTTP {r.status_code} | write outcome unknown")
             if r.status_code == 429 or r.status_code >= 500:
                 try:
                     retry_after = float(r.headers.get("Retry-After", "0"))
@@ -1263,7 +1045,7 @@ def gql(client: ShopifyClient, query: str, variables: Optional[dict] = None, ret
             errors = data.get("errors") or []
             if errors:
                 codes = {(e.get("extensions") or {}).get("code") for e in errors if isinstance(e, dict)}
-                if "THROTTLED" in codes:
+                if "THROTTLED" in codes and not any((data.get("data") or {}).values()):
                     cost = (data.get("extensions") or {}).get("cost") or {}
                     throttle = cost.get("throttleStatus") or {}
                     required = float(cost.get("requestedQueryCost") or 0)
@@ -1284,6 +1066,8 @@ def gql(client: ShopifyClient, query: str, variables: Optional[dict] = None, ret
                 last_reason = "网络连接失败（ConnectionError）"
             else:
                 last_reason = str(exc)
+            if not retry_ambiguous and isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+                raise RuntimeError(f"Shopify operation={label} | {last_reason} | write outcome unknown") from None
             if i >= attempts - 1:
                 print(f"[Shopify failed] operation={label} | attempts={attempts} | reason={last_reason}", flush=True)
                 break
@@ -1850,32 +1634,6 @@ def normalize_gid_or_numeric(entity_type: str, ref: str) -> Optional[str]:
     return None
 
 
-def resolve_product_by_handle(client: ShopifyClient, handle: str) -> Optional[str]:
-    data = gql(client, Q_PRODUCT_BY_HANDLE, {"handle": handle})
-    node = data.get("productByHandle")
-    return node["id"] if node else None
-
-
-def resolve_collection_by_handle(client: ShopifyClient, handle: str) -> Optional[str]:
-    data = gql(client, Q_COLLECTION_BY_HANDLE, {"handle": handle})
-    node = data.get("collectionByHandle")
-    return node["id"] if node else None
-
-
-def resolve_page_by_handle(client: ShopifyClient, handle: str) -> Optional[str]:
-    q = f'handle:"{handle}"'
-    data = gql(client, Q_PAGES_BY_QUERY, {"q": q, "first": 5})
-    edges = ((data.get("pages") or {}).get("edges") or [])
-    return edges[0]["node"]["id"] if edges else None
-
-
-def resolve_variant_by_sku(client: ShopifyClient, sku: str) -> Optional[str]:
-    q = f'sku:"{sku}"'
-    data = gql(client, Q_VARIANTS_BY_QUERY, {"q": q, "first": 5})
-    edges = ((data.get("productVariants") or {}).get("edges") or [])
-    return edges[0]["node"]["id"] if edges else None
-
-
 def nodes_exist_map(client: ShopifyClient, ids: list[str], chunk_size: int = 80) -> dict[str, bool]:
     out = {}
     ids = _dedupe_keep_order([x for x in ids if isinstance(x, str) and x.strip()])
@@ -1903,58 +1661,40 @@ def resolve_owner_ids(client: ShopifyClient, df_parsed: pd.DataFrame) -> pd.Data
     mask_need = df_ready["owner_id"].isna() & df_ready["owner_ref"].ne("")
     need = df_ready.loc[mask_need, ["entity_type", "owner_ref"]].drop_duplicates()
 
-    cache_product = {}
-    cache_collection = {}
-    cache_page = {}
-    cache_variant = {}
-
-    def resolve_one(entity_type: str, ref: str):
-        if entity_type == "PRODUCT":
-            if ref in cache_product:
-                return cache_product[ref]
-            v = resolve_product_by_handle(client, ref)
-            cache_product[ref] = v
-            return v
-
-        if entity_type == "COLLECTION":
-            if ref in cache_collection:
-                return cache_collection[ref]
-            v = resolve_collection_by_handle(client, ref)
-            cache_collection[ref] = v
-            return v
-
-        if entity_type == "PAGE":
-            if ref in cache_page:
-                return cache_page[ref]
-            v = resolve_page_by_handle(client, ref)
-            cache_page[ref] = v
-            return v
-
-        if entity_type == "VARIANT":
-            if ref in cache_variant:
-                return cache_variant[ref]
-            v = resolve_variant_by_sku(client, ref)
-            cache_variant[ref] = v
-            return v
-
-        return None
-
     print(f"[owner-resolution] input_rows={len(df_ready)} | direct_id_rows={int(df_ready['owner_id'].notna().sum())} | "
           f"handle_or_sku_lookups={len(need)}", flush=True)
-    lookup_started = time.perf_counter()
-    lookup_errors = 0
     resolved_map = {}
-    for lookup_no, row in enumerate(need.itertuples(index=False), 1):
-        try:
-            resolved_map[(row.entity_type, row.owner_ref)] = resolve_one(row.entity_type, row.owner_ref)
-        except Exception as exc:
-            lookup_errors += 1
-            print(f"[owner-resolution error] lookup={lookup_no}/{len(need)} | entity={row.entity_type} | "
-                  f"reason={type(exc).__name__}: {str(exc)[:250]}", flush=True)
-            resolved_map[(row.entity_type, row.owner_ref)] = None
-        if lookup_no == 1 or lookup_no % 25 == 0 or lookup_no == len(need):
-            print(f"[owner-resolution] lookups={lookup_no}/{len(need)} | errors={lookup_errors} | "
-                  f"elapsed={time.perf_counter() - lookup_started:.1f}s", flush=True)
+    lookup_errors = 0
+    for entity_type, operation, search_field in (
+        ("PRODUCT", "productByHandle", ""),
+        ("COLLECTION", "collectionByHandle", ""),
+        ("PAGE", "pages", "handle"),
+        ("VARIANT", "productVariants", "sku"),
+    ):
+        refs = need.loc[need["entity_type"].eq(entity_type), "owner_ref"].tolist()
+        if not refs:
+            continue
+        if search_field:
+            replies = _alias_batches(
+                client, operation, {"query": "String!", "first": "Int!"},
+                "edges { node { id } }",
+                [{"query": f"{search_field}:{json.dumps(ref, ensure_ascii=False)}", "first": 5} for ref in refs],
+                25, query=True, progress_every=1,
+            )
+        else:
+            replies = _alias_batches(
+                client, operation, {"handle": "String!"}, "id",
+                [{"handle": ref} for ref in refs], 25, query=True, progress_every=1,
+            )
+        for ref, (payload, error) in zip(refs, replies, strict=True):
+            if error and not error.startswith("Missing or null GraphQL result"):
+                lookup_errors += 1
+                print(f"[owner-resolution error] entity={entity_type} | reason={error[:250]}", flush=True)
+            edges = payload.get("edges") or []
+            node = (edges[0].get("node") or {}) if edges else payload
+            resolved_map[(entity_type, ref)] = node.get("id")
+
+    print(f"[owner-resolution] lookups={len(need)} | errors={lookup_errors}", flush=True)
 
     df_ready["owner_id"] = df_ready.apply(
         lambda r: r["owner_id"] if r["owner_id"] else resolved_map.get((r["entity_type"], r["owner_ref"])),
@@ -3236,45 +2976,10 @@ def _parse_product_media_connection(conn: dict[str, Any]) -> list[dict[str, Any]
 
         out.append({
             "id": _norm_str(node.get("id")),
-            "alt": _norm_str(node.get("alt")),
             "media_content_type": _norm_str(node.get("mediaContentType")),
             "status": _upper_strip(preview.get("status")),
             "urls": urls,
         })
-
-    return out
-
-
-def fetch_product_media(
-    client: ShopifyClient,
-    product_id: str,
-    page_size: int = 100,
-) -> list[dict[str, Any]]:
-    out = []
-    after = None
-
-    while True:
-        data = gql(
-            client,
-            Q_PRODUCT_MEDIA_PAGE,
-            {"id": product_id, "first": page_size, "after": after},
-        )
-        product = data.get("product")
-        if not product:
-            raise RuntimeError(
-                f"Product not found while reading media: {product_id}"
-            )
-
-        conn = product.get("media") or {}
-        out.extend(_parse_product_media_connection(conn))
-
-        page_info = conn.get("pageInfo") or {}
-        if not page_info.get("hasNextPage"):
-            break
-
-        after = page_info.get("endCursor")
-        if not after:
-            break
 
     return out
 
@@ -3364,522 +3069,248 @@ def _new_usable_image_nodes(
     return candidates
 
 
-def add_product_media_urls_resolve_ids(
-    *,
+def fetch_product_media_batches(
+    client: ShopifyClient, product_ids: list[str]
+) -> tuple[dict[str, list[dict]], dict[str, str]]:
+    """Read pages of multiple products together, retaining each product's order."""
+    pages = {product_id: [] for product_id in product_ids}
+    errors = {}
+    cursors = dict.fromkeys(product_ids)
+    while cursors:
+        following = {}
+        replies = _alias_batches(
+            client, "product", {"id": "ID!", "first": "Int!", "after": "String"},
+            PRODUCT_MEDIA_SELECTION,
+            [{"id": product_id, "first": 25, "after": after}
+             for product_id, after in cursors.items()],
+            5, query=True, argument_names=("id",),
+        )
+        for (product_id, after), (payload, error) in zip(cursors.items(), replies, strict=True):
+            conn = payload.get("media")
+            if error or payload.get("id") != product_id or not isinstance(conn, dict):
+                errors[product_id] = error or "Shopify did not return the product media"
+                continue
+            pages[product_id].extend(_parse_product_media_connection(conn))
+            page_info = conn.get("pageInfo") or {}
+            if page_info.get("hasNextPage"):
+                next_cursor = page_info.get("endCursor")
+                if not next_cursor or next_cursor == after:
+                    errors[product_id] = "Product media pagination did not advance"
+                else:
+                    following[product_id] = next_cursor
+        cursors = following
+
+    return {product_id: nodes for product_id, nodes in pages.items() if product_id not in errors}, errors
+
+
+def _resolve_product_media_batches(
     client: ShopifyClient,
-    product_id: str,
-    urls: list[str],
-    current_nodes: list[dict[str, Any]],
+    requested_by_product: dict[str, list[str]],
+    media_cache: dict[str, list[dict]],
+    resolved_cache: dict[str, dict[str, str]],
+    product_errors: dict[str, str],
     create_batch_size: int,
     poll_attempts: int,
     poll_interval: float,
-) -> tuple[dict[str, str], list[dict[str, Any]], str]:
-    """Attach missing URLs and resolve their new MediaImage IDs.
+) -> dict[str, dict[str, str]]:
+    """Read existing images, create missing images in batches and resolve their IDs."""
+    product_ids = [product_id for product_id in requested_by_product
+                   if product_id not in media_cache and product_id not in product_errors]
+    pages, errors = fetch_product_media_batches(client, product_ids)
+    media_cache.update(pages)
+    product_errors.update(errors)
 
-    Shopify product media is processed asynchronously. During that period,
-    MediaImage.image.url and preview.image.url can be blank or can later differ
-    from the original source URL. Therefore this function does not wait for URL
-    equality. It compares Product media IDs before and after productUpdate and
-    maps the newly appended MediaImage IDs to the submitted URL order.
-    """
-    requested = _dedupe_keep_order(urls)
-    if not requested:
-        return {}, list(current_nodes), ""
+    resolved_by_product = {}
+    pending = {}
+    size = max(1, min(int(create_batch_size or 1), 250))
+    for product_id, urls in requested_by_product.items():
+        if product_id in product_errors:
+            continue
+        known = resolved_cache.setdefault(product_id, {})
+        resolved = {url: known[url] for url in urls if url in known}
+        used_ids = set(resolved.values())
+        media = [node for node in media_cache[product_id] if node["id"] not in used_ids]
+        existing, missing = match_requested_urls_to_media([url for url in urls if url not in resolved], media)
+        resolved.update(existing)
+        resolved_by_product[product_id] = resolved
+        known.update(resolved)
+        if missing:
+            pending[product_id] = iter(batch for _, batch in _chunk_list(missing, size))
 
-    working_nodes = list(current_nodes)
-    resolved_new: dict[str, str] = {}
-
-    for _, batch in _chunk_list(
-        requested,
-        max(1, int(create_batch_size or 1)),
-    ):
-        before_ids = {
-            _norm_str(node.get("id"))
-            for node in working_nodes
-            if _norm_str(node.get("id"))
-        }
-
-        media_inputs = [
-            {
-                "originalSource": url,
-                "mediaContentType": "IMAGE",
-            }
-            for url in batch
-        ]
-
-        data = gql(
-            client,
-            M_PRODUCT_ADD_MEDIA,
-            {
-                "product": {"id": product_id},
-                "media": media_inputs,
-            },
+    # Submit one create operation per product in each round. The next request
+    # for the same product waits for these new IDs before comparing snapshots.
+    while pending:
+        create = {product_id: batch for product_id, chunks in pending.items()
+                  if (batch := next(chunks, None)) is not None and product_id not in product_errors}
+        if not create:
+            break
+        pending = {product_id: pending[product_id] for product_id in create}
+        before_ids = {product_id: {node["id"] for node in media_cache[product_id]} for product_id in create}
+        replies = _alias_batches(
+            client, "productUpdate", {"product": "ProductUpdateInput!", "media": "[CreateMediaInput!]!"},
+            "product { id } userErrors { field message }",
+            [{"product": {"id": product_id},
+              "media": [{"originalSource": url, "mediaContentType": "IMAGE"} for url in urls]}
+             for product_id, urls in create.items()],
+            25, retry_ambiguous=False, progress_every=1,
         )
-        resp = data.get("productUpdate") or {}
-        errs = resp.get("userErrors") or []
+        awaiting_ids = {}
+        for (product_id, urls), (payload, error) in zip(create.items(), replies, strict=True):
+            if not error and payload.get("userErrors"):
+                error = _graphql_errors(payload["userErrors"])
+            if not error and (payload.get("product") or {}).get("id") != product_id:
+                error = "Shopify did not confirm the product for media creation"
+            if error:
+                product_errors[product_id] = error
+            else:
+                awaiting_ids[product_id] = urls
 
-        if errs:
-            return (
-                resolved_new,
-                working_nodes,
-                json.dumps(errs, ensure_ascii=False)[:1000],
-            )
-
-        returned_product = resp.get("product") or {}
-        latest_nodes = _parse_product_media_connection(
-            returned_product.get("media") or {}
-        )
-
-        new_nodes = _new_usable_image_nodes(
-            latest_nodes,
-            before_ids,
-        )
-
-        # If the mutation response was truncated or the media connection has
-        # not refreshed yet, poll only until the new IDs appear. We do not wait
-        # for image URLs to become available.
         attempts = max(1, int(poll_attempts or 1))
         for attempt in range(attempts):
-            if len(new_nodes) >= len(batch):
+            if not awaiting_ids:
                 break
-
-            latest_nodes = fetch_product_media(
-                client,
-                product_id,
+            pages, errors = fetch_product_media_batches(client, list(awaiting_ids))
+            media_cache.update(pages)
+            for product_id, nodes in pages.items():
+                urls = awaiting_ids[product_id]
+                new_nodes = _new_usable_image_nodes(nodes, before_ids[product_id])
+                matched, unmatched = match_requested_urls_to_media(urls, new_nodes)
+                if unmatched:
+                    # The new ID can arrive before Shopify has processed the URL.
+                    # Use upload order only when there is exactly one new image per input
+                    # and every URL Shopify already exposed agrees with that order.
+                    if len(new_nodes) != len(urls):
+                        continue
+                    ordered = {url: node["id"] for url, node in zip(urls, new_nodes, strict=True)}
+                    if any(ordered[url] != media_id for url, media_id in matched.items()):
+                        continue
+                    matched = ordered
+                resolved_by_product[product_id].update(matched)
+                resolved_cache[product_id].update(matched)
+                del awaiting_ids[product_id]
+            if awaiting_ids and attempt + 1 < attempts:
+                time.sleep(max(0.0, float(poll_interval or 0)))
+        for product_id, urls in awaiting_ids.items():
+            product_errors[product_id] = errors.get(product_id) or (
+                f"Shopify accepted media creation but did not resolve {len(urls)} image IDs unambiguously"
             )
-            new_nodes = _new_usable_image_nodes(
-                latest_nodes,
-                before_ids,
-            )
-
-            if len(new_nodes) >= len(batch):
-                break
-
-            if attempt < attempts - 1:
-                time.sleep(
-                    max(0.0, float(poll_interval or 0))
-                )
-
-        if len(new_nodes) < len(batch):
-            observed = [
-                {
-                    "id": node.get("id"),
-                    "status": node.get("status"),
-                    "urls": node.get("urls"),
-                }
-                for node in new_nodes
-            ]
-            return (
-                resolved_new,
-                latest_nodes or working_nodes,
-                (
-                    f"productUpdate accepted media, but only "
-                    f"{len(new_nodes)}/{len(batch)} new MediaImage IDs appeared; "
-                    f"observed={json.dumps(observed, ensure_ascii=False)[:800]}"
-                ),
-            )
-
-        # Added product media is appended in CreateMediaInput order.
-        # If an unrelated concurrent addition exists, use the last N newly
-        # appended image nodes from the current Product media ordering.
-        selected_nodes = new_nodes[-len(batch):]
-
-        for source_url, node in zip(batch, selected_nodes):
-            media_id = _norm_str(node.get("id"))
-            if not media_id:
-                return (
-                    resolved_new,
-                    latest_nodes or working_nodes,
-                    f"New Product media has no ID for URL: {source_url}",
-                )
-            resolved_new[source_url] = media_id
-
-        working_nodes = latest_nodes or working_nodes
-
-    return resolved_new, working_nodes, ""
+    return resolved_by_product
 
 
-def wait_for_product_media_urls(
+def _wait_for_reorder_jobs(
     client: ShopifyClient,
-    product_id: str,
-    urls: list[str],
-    poll_attempts: int,
-    poll_interval: float,
-) -> tuple[dict[str, str], list[str], list[dict[str, Any]]]:
-    """Backward-compatible helper for existing callers.
-
-    New media creation no longer depends on this URL polling path.
-    """
-    last_nodes = []
-    resolved = {}
-    unresolved = list(urls)
-
-    for attempt in range(max(1, int(poll_attempts or 1))):
-        last_nodes = fetch_product_media(client, product_id)
-        resolved, unresolved = match_requested_urls_to_media(
-            urls,
-            last_nodes,
+    jobs: dict[str, str],
+    attempts: int,
+    interval: float,
+) -> dict[str, str]:
+    pending = dict(jobs)
+    errors = {}
+    attempts = max(1, int(attempts or 1))
+    for attempt in range(attempts):
+        if not pending:
+            break
+        replies = _alias_batches(
+            client, "node", {"id": "ID!"},
+            "... on Job { id done }", [{"id": job_id} for job_id in pending.values()], 25, query=True,
         )
-        if not unresolved:
-            return resolved, [], last_nodes
-        if attempt < max(1, int(poll_attempts or 1)) - 1:
-            time.sleep(max(0.0, float(poll_interval or 0)))
+        following = {}
+        for (product_id, job_id), (payload, error) in zip(pending.items(), replies, strict=True):
+            if error or payload.get("id") != job_id:
+                errors[product_id] = error or "Shopify did not return the reorder job"
+            elif not payload.get("done"):
+                following[product_id] = job_id
+        pending = following
+        if pending and attempt + 1 < attempts:
+            time.sleep(max(0.0, float(interval or 0)))
+    errors.update({product_id: f"Timed out waiting for reorder job {job_id}" for product_id, job_id in pending.items()})
+    return errors
 
-    return resolved, unresolved, last_nodes
 
-
-def wait_for_job(
+def _reorder_product_images(
     client: ShopifyClient,
-    job_id: str,
-    poll_attempts: int,
-    poll_interval: float,
-) -> tuple[bool, str]:
-    if not job_id:
-        return True, ""
+    product_rows: list[dict],
+    resolved: dict[str, dict[str, str]],
+    media_cache: dict[str, list[dict]],
+    product_errors: dict[str, str],
+    wait_for_completion: bool,
+    attempts: int,
+    interval: float,
+    progress_every: int,
+) -> dict:
+    changes = []
+    jobs = {}
+    reorder_errors = {}
+    failures = []
+    for row in product_rows:
+        product_id = row["owner_id"]
+        if product_id in product_errors:
+            continue
+        ordered_ids = [resolved[product_id][url] for url in row["urls"]]
+        current_ids = [node["id"] for node in media_cache[product_id] if node["id"]]
+        if current_ids[:len(ordered_ids)] == ordered_ids:
+            continue
+        moves = [{"id": media_id, "newPosition": str(position)} for position, media_id in enumerate(ordered_ids)]
+        if len(moves) > 250:
+            reorder_errors[product_id] = "Product media reorder exceeds Shopify's 250-move limit"
+            continue
+        changes.append({"id": product_id, "moves": moves})
 
-    for attempt in range(max(1, int(poll_attempts or 1))):
-        data = gql(client, Q_JOB_STATUS, {"id": job_id})
-        node = data.get("node") or {}
-        if bool(node.get("done")):
-            return True, ""
-        if attempt < max(1, int(poll_attempts or 1)) - 1:
-            time.sleep(max(0.0, float(poll_interval or 0)))
-
-    return False, f"Timed out waiting for media reorder job: {job_id}"
-
-
-def reorder_product_media(
-    client: ShopifyClient,
-    product_id: str,
-    ordered_media_ids: list[str],
-    current_media_nodes: list[dict[str, Any]],
-    job_poll_attempts: int,
-    job_poll_interval: float,
-    wait_for_job_completion: bool = False,
-) -> tuple[bool, str]:
-    if not ordered_media_ids:
-        return True, ""
-
-    current_ids = [_norm_str(x.get("id")) for x in current_media_nodes if _norm_str(x.get("id"))]
-    if current_ids[:len(ordered_media_ids)] == ordered_media_ids:
-        return True, ""
-
-    moves = [
-        {"id": media_id, "newPosition": str(position)}
-        for position, media_id in enumerate(ordered_media_ids)
-    ]
-
-    data = gql(
-        client,
-        M_PRODUCT_REORDER_MEDIA,
-        {"id": product_id, "moves": moves},
+    replies = _alias_batches(
+        client, "productReorderMedia", {"id": "ID!", "moves": "[MoveInput!]!"},
+        "job { id done } mediaUserErrors { field message code } userErrors { field message }",
+        changes, 25, retry_ambiguous=False, progress_every=progress_every,
     )
-    resp = data.get("productReorderMedia") or {}
-    errs = (resp.get("mediaUserErrors") or []) + (resp.get("userErrors") or [])
-    if errs:
-        return False, json.dumps(errs, ensure_ascii=False)[:1000]
+    for (payload, error), change in zip(replies, changes, strict=True):
+        product_id = change["id"]
+        user_errors = (payload.get("mediaUserErrors") or []) + (payload.get("userErrors") or [])
+        job = payload.get("job") or {}
+        if not error and user_errors:
+            error = _graphql_errors(user_errors)
+        if not error and not job.get("id") and not job.get("done"):
+            error = "Shopify did not confirm the reorder job"
+        if error:
+            reorder_errors[product_id] = error
+        elif wait_for_completion and not job.get("done"):
+            jobs[product_id] = job["id"]
 
-    job = resp.get("job") or {}
-    job_id = _norm_str(job.get("id"))
-    if bool(job.get("done")):
-        return True, ""
-
-    # productReorderMedia is asynchronous. For normal Edit__Core apply runs,
-    # the accepted mutation is considered successful immediately so the job
-    # does not sit in a long polling loop. Set wait_for_job_completion=True
-    # only when a blocking confirmation is explicitly required.
-    if not wait_for_job_completion:
-        return True, f"reorder_job_accepted:{job_id}"
-
-    return wait_for_job(
-        client=client,
-        job_id=job_id,
-        poll_attempts=job_poll_attempts,
-        poll_interval=job_poll_interval,
-    )
+    reorder_errors.update(_wait_for_reorder_jobs(client, jobs, attempts, interval))
+    for row in product_rows:
+        product_id = row["owner_id"]
+        error = product_errors.get(product_id) or reorder_errors.get(product_id)
+        if error:
+            failures.append(_failure(row, "product_media_apply_error", error))
+    return _apply_result(len(product_rows) - len(failures), failures)
 
 
-def _parse_variant_media_error_indices(errors: list[dict[str, Any]]) -> tuple[set[int], list[dict[str, Any]]]:
-    indexed = set()
-    non_indexed = []
-
-    for err in errors:
-        field = err.get("field") or []
-        idx = None
-        if isinstance(field, list):
-            for i, part in enumerate(field):
-                if str(part) == "variantMedia" and i + 1 < len(field):
-                    try:
-                        idx = int(field[i + 1])
-                    except Exception:
-                        idx = None
-                    break
-        if idx is None:
-            non_indexed.append(err)
-        else:
-            indexed.add(idx)
-
-    return indexed, non_indexed
-
-
-def apply_variant_media_mutation_batches(
-    *,
-    client: ShopifyClient,
-    mutation: str,
-    response_key: str,
-    product_id: str,
-    ops: list[dict[str, Any]],
-    batch_size: int,
-    operation_name: str,
-) -> dict[str, Any]:
-    """Apply append/detach variant-media inputs and return failed row keys."""
-    failed_keys = set()
-    detail_fail_rows = []
-
-    if not ops:
-        return {"failed_keys": failed_keys, "detail_fail_rows": detail_fail_rows}
-
-    total_batches = (len(ops) + batch_size - 1) // batch_size
-    for batch_no, (_, batch) in enumerate(_chunk_list(ops, batch_size), start=1):
-        variables = {
-            "productId": product_id,
-            "variantMedia": [x["input"] for x in batch],
-        }
-        print(
-            f"  {operation_name} {batch_no}/{total_batches}: "
-            f"{len(batch)} variants ... ",
-            end="",
-            flush=True,
+def _detach_variant_images(
+    client: ShopifyClient, inputs: list[dict], meta: list[dict], batch_size: int, progress_every: int
+) -> dict:
+    size = _write_batch_size(batch_size)
+    batches = _variant_request_batches(inputs, meta, size, "detach_input")
+    failures = []
+    print(f"=== productVariantDetachMedia | variants={len(inputs)} | HTTP batches={len(batches)} ===", flush=True)
+    for number, batch in enumerate(batches, 1):
+        if number in {1, len(batches)} or number % progress_every == 0:
+            print(f"[productVariantDetachMedia] HTTP batch {number}/{len(batches)} | products={len(batch)}", flush=True)
+        replies = _alias_batches(
+            client, "productVariantDetachMedia",
+            {"productId": "ID!", "variantMedia": "[ProductVariantDetachMediaInput!]!"},
+            "productVariants { id } userErrors { field message code }",
+            [{"productId": product_id, "variantMedia": [inp for inp, _ in items]}
+             for product_id, items in batch.items()],
+            size,
         )
-
-        try:
-            data = gql(client, mutation, variables)
-            resp = data.get(response_key) or {}
-            errs = resp.get("userErrors") or []
-
-            if not errs:
-                print("OK", flush=True)
-                continue
-
-            indexed, non_indexed = _parse_variant_media_error_indices(errs)
-
-            if non_indexed:
-                for op in batch:
-                    failed_keys.add(op["row_key"])
-                    detail_fail_rows.append({
-                        "entity_type": "VARIANT",
-                        "owner_id": op["variant_id"],
-                        "field_key": VARIANT_IMAGE_FIELD_KEY,
-                        "error_reason": f"{operation_name}_batch_error",
-                        "message": (
-                            f"sheet_row={op.get('sheet_row')} | product_id={product_id} | "
-                            f"errors={json.dumps(non_indexed, ensure_ascii=False)[:500]}"
-                        ),
-                    })
-                print(f"FAILED (fail={len(batch)})", flush=True)
-                continue
-
-            for idx in indexed:
-                if 0 <= idx < len(batch):
-                    op = batch[idx]
-                    failed_keys.add(op["row_key"])
-                    matched = [
-                        e for e in errs
-                        if isinstance(e.get("field"), list)
-                        and "variantMedia" in [str(x) for x in e.get("field")]
-                    ]
-                    detail_fail_rows.append({
-                        "entity_type": "VARIANT",
-                        "owner_id": op["variant_id"],
-                        "field_key": VARIANT_IMAGE_FIELD_KEY,
-                        "error_reason": f"{operation_name}_error",
-                        "message": (
-                            f"sheet_row={op.get('sheet_row')} | product_id={product_id} | "
-                            f"error={json.dumps((matched or errs)[:1], ensure_ascii=False)[:500]}"
-                        ),
-                    })
-
-            print(f"PARTIAL_FAIL (fail={len(indexed)})", flush=True)
-
-        except Exception as e:
-            for op in batch:
-                failed_keys.add(op["row_key"])
-                detail_fail_rows.append({
-                    "entity_type": "VARIANT",
-                    "owner_id": op["variant_id"],
-                    "field_key": VARIANT_IMAGE_FIELD_KEY,
-                    "error_reason": f"{operation_name}_exception",
-                    "message": (
-                        f"sheet_row={op.get('sheet_row')} | product_id={product_id} | "
-                        f"exception={e}"
-                    ),
-                })
-            print(f"FAILED (fail={len(batch)})", flush=True)
-
-    return {"failed_keys": failed_keys, "detail_fail_rows": detail_fail_rows}
-
-
-
-def apply_variant_media_id_plan(
-    *,
-    client: ShopifyClient,
-    variant_inputs: list[dict[str, Any]],
-    variant_meta_rows: list[dict[str, Any]],
-    batch_size: int,
-    retry_attempts: int,
-    retry_interval: float,
-    progress_every_batches: int = 10,
-) -> dict[str, Any]:
-    """Batch Variant mediaId assignments with compact progress output."""
-    grouped_inputs = defaultdict(list)
-    grouped_meta = defaultdict(list)
-
-    for inp, meta in zip(variant_inputs, variant_meta_rows):
-        product_id = inp["product_id"]
-        grouped_inputs[product_id].append(inp["variant_input"])
-        grouped_meta[product_id].append(meta)
-
-    total = len(variant_inputs)
-    total_batches = (
-        sum(
-            (len(items) + batch_size - 1) // batch_size
-            for items in grouped_inputs.values()
-        )
-        if total
-        else 0
-    )
-
-    print(
-        f"=== Applying Variant mediaId batches === "
-        f"total={total}, batches={total_batches}, batch_size={batch_size}"
-    )
-
-    if total == 0:
-        print(
-            "=== Variant mediaId batches done === "
-            "total=0, ok=0, fail=0"
-        )
-        return {
-            "ok_count": 0,
-            "fail_count": 0,
-            "detail_fail_rows": [],
-        }
-
-    ok_count = 0
-    fail_count = 0
-    detail_fail_rows = []
-    batch_no = 0
-    started_at = time.perf_counter()
-    progress_every_batches = max(1, int(progress_every_batches or 1))
-
-    for product_id in grouped_inputs:
-        inputs = grouped_inputs[product_id]
-        metas = grouped_meta[product_id]
-
-        for start_idx, batch_inputs in _chunk_list(
-            inputs,
-            max(1, int(batch_size or 1)),
-        ):
-            batch_no += 1
-            batch_meta = metas[
-                start_idx:start_idx + len(batch_inputs)
-            ]
-
-            last_errors = []
-            last_exception = None
-            success = False
-
-            for attempt in range(
-                max(1, int(retry_attempts or 1))
-            ):
-                try:
-                    data = gql(
-                        client,
-                        M_PRODUCT_VARIANTS_BULK_UPDATE,
-                        {
-                            "productId": product_id,
-                            "variants": batch_inputs,
-                            "allowPartialUpdates": True,
-                        },
-                    )
-                    resp = (
-                        data.get("productVariantsBulkUpdate")
-                        or {}
-                    )
-                    last_errors = resp.get("userErrors") or []
-                    last_exception = None
-
-                    if not last_errors:
-                        success = True
-                        break
-
-                except Exception as exc:
-                    last_exception = exc
-                    last_errors = []
-
-                if attempt < max(1, int(retry_attempts or 1)) - 1:
-                    time.sleep(
-                        max(0.0, float(retry_interval or 0))
-                    )
-
-            if success:
-                ok_count += len(batch_inputs)
-            else:
-                fail_count += len(batch_inputs)
-
-                if last_exception is not None:
-                    error_text = f"exception={last_exception}"
-                else:
-                    error_text = (
-                        "user_errors="
-                        + json.dumps(
-                            last_errors,
-                            ensure_ascii=False,
-                        )[:700]
-                    )
-
-                for meta in batch_meta:
-                    detail_fail_rows.append({
-                        "entity_type": "VARIANT",
-                        "owner_id": meta.get("owner_id", ""),
-                        "field_key": VARIANT_IMAGE_FIELD_KEY,
-                        "error_reason": "variant_media_bulk_update_error",
-                        "message": (
-                            f"sheet_rows={meta.get('sheet_rows')} | "
-                            f"product_id={product_id} | {error_text}"
-                        ),
-                    })
-
-            if (
-                batch_no == total_batches
-                or batch_no % progress_every_batches == 0
-            ):
-                elapsed = max(
-                    0.001,
-                    time.perf_counter() - started_at,
-                )
-                rate = batch_no / elapsed
-                remaining = max(0, total_batches - batch_no)
-                eta_seconds = int(remaining / rate) if rate > 0 else 0
-
-                print(
-                    f"[variant media apply] batches="
-                    f"{batch_no}/{total_batches} | "
-                    f"ok={ok_count} | fail={fail_count} | "
-                    f"eta={eta_seconds}s",
-                    flush=True,
-                )
-
-    print(
-        f"=== Variant mediaId batches done === "
-        f"total={total}, ok={ok_count}, fail={fail_count}"
-    )
-
-    return {
-        "ok_count": ok_count,
-        "fail_count": fail_count,
-        "detail_fail_rows": detail_fail_rows,
-    }
+        for (product_id, items), (payload, error) in zip(batch.items(), replies, strict=True):
+            errors = payload.get("userErrors") or []
+            indexed, unassigned = _indexed_errors(errors, "variantMedia", len(items))
+            returned_ids = {variant["id"] for variant in payload.get("productVariants") or []}
+            for index, (inp, row) in enumerate(items):
+                row_error = error or (_graphql_errors(indexed[index]) if index in indexed else "")
+                if not row_error and inp["variantId"] not in returned_ids:
+                    row_error = _graphql_errors(unassigned) if unassigned else "Shopify did not confirm the variant media detach"
+                if row_error:
+                    failures.append(_failure(row, "variant_media_clear_error", f"product_id={product_id} | {row_error}"))
+    return _apply_result(len(inputs) - len(failures), failures)
 
 
 def apply_media_plan(
@@ -3899,515 +3330,74 @@ def apply_media_plan(
     progress_every_products: int = 100,
     progress_every_batches: int = 10,
 ) -> dict[str, Any]:
-    """Apply Product and Variant image fields with compact progress output."""
+    """Batch product media reads, uploads and reorders, then variant assignments and detaches."""
     total = len(product_rows) + len(variant_rows)
-    print(
-        f"=== Applying media core === total={total}, "
-        f"product_rows={len(product_rows)}, "
-        f"variant_rows={len(variant_rows)}"
+    print(f"=== media core | product_rows={len(product_rows)} | variant_rows={len(variant_rows)} ===", flush=True)
+    media_cache = {}
+    resolved_cache = {}
+    product_errors = {}
+    product_urls = {row["owner_id"]: row["urls"] for row in product_rows}
+    resolved = _resolve_product_media_batches(
+        client, product_urls, media_cache, resolved_cache, product_errors,
+        create_batch_size, media_poll_attempts, media_poll_interval,
+    )
+    product_result = _reorder_product_images(
+        client, product_rows, resolved, media_cache, product_errors,
+        wait_for_reorder_job, reorder_poll_attempts, reorder_poll_interval,
+        max(1, int(progress_every_products or 1) // 25),
     )
 
-    ok_count = 0
-    fail_count = 0
-    detail_fail_rows: list[dict[str, Any]] = []
-    media_cache: dict[str, list[dict[str, Any]]] = {}
-
-    progress_every_products = max(
-        1,
-        int(progress_every_products or 1),
-    )
-
-    # -----------------------------------------------------
-    # Product: core.product.images_urls
-    # -----------------------------------------------------
-    if product_rows:
-        product_started_at = time.perf_counter()
-        product_attached = 0
-
-        for row_no, row in enumerate(product_rows, start=1):
-            product_id = row["owner_id"]
-            urls = row["urls"]
-
-            try:
-                current_nodes = media_cache.get(product_id)
-                if current_nodes is None:
-                    current_nodes = fetch_product_media(
-                        client,
-                        product_id,
-                    )
-
-                resolved, missing_urls = match_requested_urls_to_media(
-                    urls,
-                    current_nodes,
-                )
-
-                if missing_urls:
-                    product_attached += len(missing_urls)
-
-                    created_map, current_nodes, create_error = (
-                        add_product_media_urls_resolve_ids(
-                            client=client,
-                            product_id=product_id,
-                            urls=missing_urls,
-                            current_nodes=current_nodes,
-                            create_batch_size=create_batch_size,
-                            poll_attempts=media_poll_attempts,
-                            poll_interval=media_poll_interval,
-                        )
-                    )
-
-                    if create_error:
-                        raise RuntimeError(
-                            f"add/resolve media failed: {create_error}"
-                        )
-
-                    resolved.update(created_map)
-
-                unresolved = [
-                    url
-                    for url in urls
-                    if not _norm_str(resolved.get(url))
-                ]
-                if unresolved:
-                    raise RuntimeError(
-                        "Cannot resolve MediaImage ID(s): "
-                        + json.dumps(
-                            unresolved[:5],
-                            ensure_ascii=False,
-                        )
-                    )
-
-                ordered_ids = [resolved[url] for url in urls]
-
-                reordered, reorder_message = reorder_product_media(
-                    client=client,
-                    product_id=product_id,
-                    ordered_media_ids=ordered_ids,
-                    current_media_nodes=current_nodes,
-                    job_poll_attempts=reorder_poll_attempts,
-                    job_poll_interval=reorder_poll_interval,
-                    wait_for_job_completion=wait_for_reorder_job,
-                )
-                if not reordered:
-                    raise RuntimeError(reorder_message)
-
-                media_cache[product_id] = current_nodes
-                ok_count += 1
-
-            except Exception as exc:
-                fail_count += 1
-                detail_fail_rows.append({
-                    "entity_type": "PRODUCT",
-                    "owner_id": product_id,
-                    "field_key": PRODUCT_IMAGES_FIELD_KEY,
-                    "error_reason": "product_media_apply_error",
-                    "message": (
-                        f"sheet_row={row.get('sheet_row')} | "
-                        f"exception={exc}"
-                    ),
-                })
-
-            if (
-                row_no == len(product_rows)
-                or row_no % progress_every_products == 0
-            ):
-                elapsed = max(
-                    0.001,
-                    time.perf_counter() - product_started_at,
-                )
-                rate = row_no / elapsed
-                remaining = max(0, len(product_rows) - row_no)
-                eta_seconds = int(remaining / rate) if rate > 0 else 0
-
-                print(
-                    f"[product media] products="
-                    f"{row_no}/{len(product_rows)} | "
-                    f"ok={ok_count} | fail={fail_count} | "
-                    f"attached={product_attached} | "
-                    f"eta={eta_seconds}s",
-                    flush=True,
-                )
-
-    # -----------------------------------------------------
-    # Variant: core.variant.image_url
-    # -----------------------------------------------------
-    variant_by_product = defaultdict(list)
+    variant_urls = defaultdict(list)
     for row in variant_rows:
-        variant_by_product[row["product_id"]].append(row)
-
-    variant_set_inputs: list[dict[str, Any]] = []
-    variant_set_meta: list[dict[str, Any]] = []
-    already_correct_count = 0
-
-    product_groups = list(variant_by_product.items())
-
-    if product_groups:
-        prepare_started_at = time.perf_counter()
-        prepare_ready_products = 0
-        prepare_failed_products = 0
-        prepare_variants = 0
-        prepare_attached = 0
-
-        print(
-            f"=== Preparing Variant media === "
-            f"products={len(product_groups)}, "
-            f"variants={len(variant_rows)}"
-        )
-
-        for product_no, (product_id, rows_for_product) in enumerate(
-            product_groups,
-            start=1,
-        ):
-            set_rows = [
-                row
-                for row in rows_for_product
-                if row["action"] == "SET"
-            ]
-            clear_rows = [
-                row
-                for row in rows_for_product
-                if row["action"] == "CLEAR"
-            ]
-
-            if set_rows:
-                prepare_variants += len(set_rows)
-
-                try:
-                    current_nodes = media_cache.get(product_id)
-                    if current_nodes is None:
-                        current_nodes = fetch_product_media(
-                            client,
-                            product_id,
-                        )
-
-                    requested_urls = _dedupe_keep_order([
-                        row["url"]
-                        for row in set_rows
-                    ])
-                    resolved, missing_urls = (
-                        match_requested_urls_to_media(
-                            requested_urls,
-                            current_nodes,
-                        )
-                    )
-
-                    if missing_urls:
-                        prepare_attached += len(missing_urls)
-
-                        created_map, current_nodes, create_error = (
-                            add_product_media_urls_resolve_ids(
-                                client=client,
-                                product_id=product_id,
-                                urls=missing_urls,
-                                current_nodes=current_nodes,
-                                create_batch_size=create_batch_size,
-                                poll_attempts=media_poll_attempts,
-                                poll_interval=media_poll_interval,
-                            )
-                        )
-
-                        if create_error:
-                            raise RuntimeError(
-                                f"add/resolve media failed: {create_error}"
-                            )
-
-                        resolved.update(created_map)
-
-                    media_cache[product_id] = current_nodes
-
-                    for row in set_rows:
-                        target_media_id = _norm_str(
-                            resolved.get(row["url"])
-                        )
-                        if not target_media_id:
-                            raise RuntimeError(
-                                "Cannot resolve MediaImage ID for URL: "
-                                + row["url"]
-                            )
-
-                        current_media_ids = _dedupe_keep_order(
-                            row.get("current_media_ids") or []
-                        )
-
-                        if current_media_ids == [target_media_id]:
-                            already_correct_count += 1
-                            continue
-
-                        variant_set_inputs.append({
-                            "product_id": product_id,
-                            "variant_input": {
-                                "id": row["owner_id"],
-                                "mediaId": target_media_id,
-                            },
-                        })
-                        variant_set_meta.append({
-                            "entity_type": "VARIANT",
-                            "owner_id": row["owner_id"],
-                            "product_id": product_id,
-                            "field_key": VARIANT_IMAGE_FIELD_KEY,
-                            "sheet_rows": [row.get("sheet_row")],
-                            "media_plan": "variant_media_id",
-                        })
-
-                    prepare_ready_products += 1
-
-                except Exception as exc:
-                    prepare_failed_products += 1
-                    fail_count += len(set_rows)
-
-                    for row in set_rows:
-                        detail_fail_rows.append({
-                            "entity_type": "VARIANT",
-                            "owner_id": row["owner_id"],
-                            "field_key": VARIANT_IMAGE_FIELD_KEY,
-                            "error_reason": "variant_media_prepare_error",
-                            "message": (
-                                f"sheet_row={row.get('sheet_row')} | "
-                                f"product_id={product_id} | "
-                                f"exception={exc}"
-                            ),
-                        })
-
-            if clear_rows:
-                detach_ops = []
-                clear_without_media = 0
-
-                for row in clear_rows:
-                    current_ids = _dedupe_keep_order(
-                        row.get("current_media_ids") or []
-                    )
-                    if not current_ids:
-                        clear_without_media += 1
-                        continue
-
-                    detach_ops.append({
-                        "row_key": (
-                            f"{row['owner_id']}|"
-                            f"{row.get('sheet_row')}|clear"
-                        ),
-                        "variant_id": row["owner_id"],
-                        "sheet_row": row.get("sheet_row"),
-                        "input": {
-                            "variantId": row["owner_id"],
-                            "mediaIds": current_ids,
-                        },
-                    })
-
-                detach_result = apply_variant_media_mutation_batches(
-                    client=client,
-                    mutation=M_VARIANT_DETACH_MEDIA,
-                    response_key="productVariantDetachMedia",
-                    product_id=product_id,
-                    ops=detach_ops,
-                    batch_size=max(
-                        1,
-                        int(variant_batch_size or 1),
-                    ),
-                    operation_name="variant_media_clear",
-                )
-
-                clear_fail = len(
-                    detach_result["failed_keys"]
-                )
-                clear_ok = (
-                    len(detach_ops)
-                    - clear_fail
-                    + clear_without_media
-                )
-                ok_count += clear_ok
-                fail_count += clear_fail
-                detail_fail_rows.extend(
-                    detach_result["detail_fail_rows"]
-                )
-
-            if (
-                product_no == len(product_groups)
-                or product_no % progress_every_products == 0
-            ):
-                elapsed = max(
-                    0.001,
-                    time.perf_counter() - prepare_started_at,
-                )
-                rate = product_no / elapsed
-                remaining = max(
-                    0,
-                    len(product_groups) - product_no,
-                )
-                eta_seconds = int(remaining / rate) if rate > 0 else 0
-
-                print(
-                    f"[variant media prepare] products="
-                    f"{product_no}/{len(product_groups)} | "
-                    f"variants={prepare_variants} | "
-                    f"ready={prepare_ready_products} | "
-                    f"fail={prepare_failed_products} | "
-                    f"attached={prepare_attached} | "
-                    f"eta={eta_seconds}s",
-                    flush=True,
-                )
-
-    if variant_set_inputs:
-        variant_set_result = apply_variant_media_id_plan(
-            client=client,
-            variant_inputs=variant_set_inputs,
-            variant_meta_rows=variant_set_meta,
-            batch_size=max(
-                1,
-                int(variant_batch_size or 1),
-            ),
-            retry_attempts=variant_assign_retry_attempts,
-            retry_interval=variant_assign_retry_interval,
-            progress_every_batches=progress_every_batches,
-        )
-
-        ok_count += variant_set_result["ok_count"]
-        fail_count += variant_set_result["fail_count"]
-        detail_fail_rows.extend(
-            variant_set_result["detail_fail_rows"]
-        )
-
-    ok_count += already_correct_count
-
-    print(
-        f"=== media core done === total={total}, "
-        f"ok={ok_count}, fail={fail_count}, "
-        f"already_correct={already_correct_count}"
+        if row["action"] == "SET":
+            variant_urls[row["product_id"]].append(row["url"])
+    resolved = _resolve_product_media_batches(
+        client, {product_id: _dedupe_keep_order(urls) for product_id, urls in variant_urls.items()},
+        media_cache, resolved_cache, product_errors,
+        create_batch_size, media_poll_attempts, media_poll_interval,
     )
 
-    return {
-        "ok_count": ok_count,
-        "fail_count": fail_count,
-        "detail_fail_rows": detail_fail_rows,
-    }
-
-
-# =========================================================
-# Apply helpers
-# =========================================================
-
-def parse_error_index(field_path):
-    try:
-        if isinstance(field_path, list) and len(field_path) >= 2 and str(field_path[0]) == "metafields":
-            return int(field_path[1])
-    except Exception:
-        return None
-    return None
-
-
-def apply_metafield_plan(
-    client: ShopifyClient,
-    set_inputs: list[dict[str, Any]],
-    meta_rows: list[dict[str, Any]],
-    set_batch_size: int,
-) -> dict[str, Any]:
-    total = len(set_inputs)
-    total_batches = (total + set_batch_size - 1) // set_batch_size if total else 0
-
-    print(f"=== Applying metafieldsSet === total={total}, batches={total_batches}, batch_size={set_batch_size}")
-
-    if total == 0:
-        print(f"=== metafieldsSet done === total=0, ok=0, fail=0")
-        return {"ok_count": 0, "fail_count": 0, "detail_fail_rows": []}
-
-    ok_count = 0
-    fail_count = 0
-    detail_fail_rows = []
-
-    for batch_no, (start_idx, batch) in enumerate(_chunk_list(set_inputs, set_batch_size), start=1):
-        meta_batch = meta_rows[start_idx:start_idx + len(batch)]
-        print(f"Batch {batch_no}/{total_batches}: {len(batch)} items ... ", end="", flush=True)
-
-        try:
-            data = gql(client, M_METAFIELDS_SET, {"metafields": batch})
-            resp = data["metafieldsSet"]
-            user_errors = resp.get("userErrors") or []
-
-            if not user_errors:
-                ok_count += len(batch)
-                print("OK", flush=True)
+    set_inputs, set_meta = [], []
+    detach_inputs, detach_meta = [], []
+    no_change = 0
+    failures = product_result["detail_fail_rows"]
+    for row in variant_rows:
+        product_id, variant_id = row["product_id"], row["owner_id"]
+        current_ids = _dedupe_keep_order(row.get("current_media_ids") or [])
+        if row["action"] == "CLEAR":
+            if not current_ids:
+                no_change += 1
                 continue
+            detach_inputs.append({"product_id": product_id,
+                                  "detach_input": {"variantId": variant_id, "mediaIds": current_ids}})
+            detach_meta.append(row)
+            continue
 
-            err_by_i = {}
-            non_indexed_errors = []
+        media_id = resolved.get(product_id, {}).get(row["url"])
+        if media_id is None or product_id in product_errors:
+            failures.append(_failure(
+                row, "variant_media_prepare_error",
+                product_errors.get(product_id) or "Could not resolve the variant image ID",
+            ))
+        elif current_ids == [media_id]:
+            no_change += 1
+        else:
+            set_inputs.append({"product_id": product_id, "variant_input": {"id": variant_id, "mediaId": media_id}})
+            set_meta.append(row)
 
-            for e in user_errors:
-                idx = parse_error_index(e.get("field"))
-                if idx is None:
-                    non_indexed_errors.append(e)
-                else:
-                    err_by_i.setdefault(idx, []).append(e)
-
-            fail_items = 0
-            for idx, errs in err_by_i.items():
-                if not (0 <= idx < len(meta_batch)):
-                    continue
-                fail_items += 1
-                r = meta_batch[idx]
-                inp = batch[idx]
-                detail_fail_rows.append({
-                    "entity_type": r.get("entity_type", ""),
-                    "owner_id": r.get("owner_id", ""),
-                    "field_key": r.get("field_key", ""),
-                    "error_reason": "shopify_user_error",
-                    "message": (
-                        f"sheet_row={r.get('sheet_row')} | "
-                        f"msg={errs[0].get('message', '')} | "
-                        f"field={errs[0].get('field')} | "
-                        f"ns={inp.get('namespace')} key={inp.get('key')} type={inp.get('type')}"
-                    ),
-                })
-
-            if fail_items == 0:
-                fail_count += len(batch)
-                detail_fail_rows.append({
-                    "entity_type": "",
-                    "owner_id": "",
-                    "field_key": "",
-                    "error_reason": "shopify_batch_error",
-                    "message": (
-                        f"batch_error start={start_idx} size={len(batch)} | "
-                        f"user_errors={json.dumps(non_indexed_errors, ensure_ascii=False)[:500]}"
-                    ),
-                })
-                print(f"FAILED (fail={len(batch)})", flush=True)
-            else:
-                batch_ok = len(batch) - fail_items
-                ok_count += batch_ok
-                fail_count += fail_items
-                print(f"PARTIAL_FAIL (ok={batch_ok}, fail={fail_items})", flush=True)
-
-        except Exception as e:
-            fail_count += len(batch)
-            for r in meta_batch:
-                detail_fail_rows.append({
-                    "entity_type": r.get("entity_type", ""),
-                    "owner_id": r.get("owner_id", ""),
-                    "field_key": r.get("field_key", ""),
-                    "error_reason": "batch_exception",
-                    "message": f"sheet_row={r.get('sheet_row')} | exception: {e}",
-                })
-            print(f"FAILED (fail={len(batch)})", flush=True)
-
-    print(f"=== metafieldsSet done === total={total}, ok={ok_count}, fail={fail_count}")
-    return {"ok_count": ok_count, "fail_count": fail_count, "detail_fail_rows": detail_fail_rows}
-    
-
-def fetch_product_tags(client: ShopifyClient, product_id: str) -> list[str]:
-    q = """
-    query($id: ID!) {
-      node(id: $id) {
-        ... on Product {
-          id
-          tags
-        }
-      }
-    }
-    """
-    data = gql(client, q, {"id": product_id})
-    node = data.get("node")
-    if not node:
-        raise RuntimeError(f"Product not found for tag delta: {product_id}")
-    return node.get("tags") or []
+    detached = _detach_variant_images(
+        client, detach_inputs, detach_meta, variant_batch_size, max(1, int(progress_every_batches or 1)),
+    )
+    assigned = _apply_variant_updates(
+        client, set_inputs, set_meta, variant_batch_size,
+        retry_attempts=variant_assign_retry_attempts,
+        retry_interval=variant_assign_retry_interval,
+        progress_every=progress_every_batches,
+    ) if set_inputs else _apply_result(0, [])
+    ok_count = product_result["ok_count"] + detached["ok_count"] + assigned["ok_count"] + no_change
+    failures.extend(detached["detail_fail_rows"] + assigned["detail_fail_rows"])
+    print(f"=== media core done | total={total} | ok={ok_count} | fail={len(failures)} ===", flush=True)
+    return _apply_result(ok_count, failures)
 
 
 def _build_tag_delta_mutation(rows: list[dict[str, Any]]) -> tuple[str, dict]:
@@ -4520,6 +3510,206 @@ def apply_product_tag_delta_batches(
     return {"ok_count": ok_count, "fail_count": len(failures), "detail_fail_rows": failures}
 
 
+def _write_batch_size(size: int) -> int:
+    return max(1, min(int(size or 1), 25))
+
+
+def _failure(meta: dict, reason: str, message: str) -> dict:
+    rows = meta.get("sheet_rows")
+    row_location = f"sheet_rows={rows}" if rows is not None else f"sheet_row={meta.get('sheet_row')}"
+    return {
+        "entity_type": meta.get("entity_type", ""),
+        "owner_id": meta.get("owner_id", ""),
+        "field_key": meta.get("field_key", ""),
+        "error_reason": reason,
+        "message": f"{row_location} | {message}",
+    }
+
+
+def _apply_result(ok_count: int, failures: list[dict]) -> dict:
+    return {"ok_count": ok_count, "fail_count": len(failures), "detail_fail_rows": failures}
+
+
+def _graphql_errors(errors: list) -> str:
+    return json.dumps(errors, ensure_ascii=False)[:1000]
+
+
+def _alias_batches(
+    client: ShopifyClient,
+    operation: str,
+    variable_types: dict[str, str],
+    selection: str,
+    operations: list[dict],
+    size: int,
+    *,
+    query: bool = False,
+    argument_names: tuple[str, ...] | None = None,
+    retry_ambiguous: bool = True,
+    progress_every: int = 0,
+):
+    """Yield per-operation payloads in input order, including partial responses."""
+    kind = "query" if query else "mutation"
+    batch_count = (len(operations) + size - 1) // size
+    if progress_every:
+        print(f"=== {operation} | operations={len(operations)} | HTTP batches={batch_count} | "
+              f"operations_per_batch={size} ===", flush=True)
+    for batch_no, (_, batch) in enumerate(_chunk_list(operations, size), 1):
+        declarations = []
+        selections = []
+        variables = {}
+        for index, values in enumerate(batch):
+            names = {name: f"${name}{index}" for name in variable_types}
+            arguments = ", ".join(f"{name}: {names[name]}" for name in (argument_names or variable_types))
+            for name, value in values.items():
+                declarations.append(f"{names[name]}: {variable_types[name]}")
+                variables[names[name][1:]] = value
+            fields = Template(selection).substitute(names)
+            selections.append(f"op{index}: {operation}({arguments}) {{ {fields} }}")
+
+        document = f"{kind} {operation}Batch(" + ", ".join(declarations) + ") {\n"
+        document += "\n".join(selections) + "\n}"
+        if progress_every and (batch_no % progress_every == 0 or batch_no in {1, batch_count}):
+            print(f"[{operation}] HTTP batch {batch_no}/{batch_count} | operations={len(batch)}", flush=True)
+
+        errors_by_alias = defaultdict(list)
+        try:
+            try:
+                data = (gql(client, document, variables) if retry_ambiguous else
+                        gql(client, document, variables, retry_ambiguous=False))
+            except _PartialGqlError as exc:
+                data = exc.data
+                for error in exc.errors:
+                    path = error.get("path") or [None]
+                    errors_by_alias[path[0]].append(error)
+        except Exception as exc:
+            yield from (({}, str(exc)) for _ in batch)
+            continue
+
+        for index in range(len(batch)):
+            alias = f"op{index}"
+            errors = errors_by_alias[None] + errors_by_alias[alias]
+            payload = data.get(alias)
+            if errors:
+                yield {}, _graphql_errors(errors)
+            elif not isinstance(payload, dict):
+                yield {}, f"Missing or null GraphQL result for {alias}"
+            else:
+                yield payload, ""
+
+
+def _indexed_errors(errors: list, argument: str, item_count: int) -> tuple[dict, list]:
+    indexed = defaultdict(list)
+    unassigned = []
+    for error in errors:
+        path = error.get("field") or []
+        index = None
+        if isinstance(path, list) and argument in path:
+            position = path.index(argument) + 1
+            if position < len(path) and str(path[position]).isdigit():
+                index = int(path[position])
+        if index is None or index >= item_count:
+            unassigned.append(error)
+        else:
+            indexed[index].append(error)
+    return indexed, unassigned
+
+
+def apply_metafield_plan(
+    client: ShopifyClient,
+    set_inputs: list[dict[str, Any]],
+    meta_rows: list[dict[str, Any]],
+    set_batch_size: int,
+) -> dict[str, Any]:
+    size = _write_batch_size(set_batch_size)
+    batches = []
+    failures = []
+    batch = []
+    batch_keys = set()
+    # Shopify limits each atomic metafieldsSet request to 25 fields and 10 MB.
+    max_bytes = 10_000_000
+    overhead = len(json.dumps({"query": M_METAFIELDS_SET, "variables": {"metafields": []}}))
+    batch_bytes = overhead
+    for inp, meta in zip(set_inputs, meta_rows, strict=True):
+        item_bytes = len(json.dumps(inp, ensure_ascii=True)) + 2
+        if overhead + item_bytes > max_bytes:
+            failures.append(_failure(meta, "metafield_payload_too_large", "Metafield exceeds the 10 MB request limit"))
+            continue
+        key = (inp["ownerId"], inp["namespace"], inp["key"])
+        if len(batch) == size or batch_bytes + item_bytes > max_bytes or key in batch_keys:
+            batches.append(batch)
+            batch, batch_keys, batch_bytes = [], set(), overhead
+        batch.append((inp, meta))
+        batch_keys.add(key)
+        batch_bytes += item_bytes
+    if batch:
+        batches.append(batch)
+
+    ok_count = 0
+    print(f"=== metafieldsSet | fields={len(set_inputs)} | initial HTTP batches={len(batches)} | "
+          f"fields_per_batch={size} ===", flush=True)
+    for number, pending in enumerate(batches, 1):
+        print(f"[metafieldsSet] HTTP batch {number}/{len(batches)} | fields={len(pending)}", flush=True)
+        while pending:
+            try:
+                data = gql(client, M_METAFIELDS_SET, {"metafields": [inp for inp, _ in pending]})
+                payload = data["metafieldsSet"]
+                errors = payload["userErrors"]
+                if not errors and len(payload.get("metafields") or []) != len(pending):
+                    raise RuntimeError("Shopify did not confirm every metafield in the batch")
+            except Exception as exc:
+                failures.extend(_failure(meta, "metafield_batch_exception", str(exc)) for _, meta in pending)
+                break
+
+            if not errors:
+                ok_count += len(pending)
+                break
+
+            indexed, unassigned = _indexed_errors(errors, "metafields", len(pending))
+            if unassigned:
+                failures.extend(_failure(meta, "metafield_batch_error", _graphql_errors(errors))
+                                for _, meta in pending)
+                break
+
+            # The entire original batch rolled back. Retry the remaining inputs together.
+            for index, item_errors in indexed.items():
+                failures.append(_failure(pending[index][1], "metafield_user_error", _graphql_errors(item_errors)))
+            pending = [item for index, item in enumerate(pending) if index not in indexed]
+            if pending:
+                print(f"[metafieldsSet] Shopify rejected the batch | retrying {len(pending)} remaining fields", flush=True)
+
+    print(f"=== metafieldsSet done | fields={len(set_inputs)} | ok={ok_count} | fail={len(failures)} ===", flush=True)
+    return _apply_result(ok_count, failures)
+
+
+def _apply_owner_updates(
+    client: ShopifyClient,
+    operation: str,
+    object_key: str,
+    variable_types: dict[str, str],
+    operations: list[dict],
+    meta_rows: list[dict],
+    expected_ids: list[str],
+    batch_size: int,
+) -> dict:
+    failures = []
+    ok_count = 0
+    replies = _alias_batches(
+        client, operation, variable_types, f"{object_key} {{ id }} userErrors {{ field message }}",
+        operations, _write_batch_size(batch_size), progress_every=1,
+    )
+    for (payload, error), meta, expected_id in zip(replies, meta_rows, expected_ids, strict=True):
+        if not error and payload.get("userErrors"):
+            error = _graphql_errors(payload["userErrors"])
+        if not error and (payload.get(object_key) or {}).get("id") != expected_id:
+            error = f"Shopify did not confirm the updated {object_key} ID"
+        if error:
+            failures.append(_failure(meta, f"{operation}_error", error))
+        else:
+            ok_count += 1
+    print(f"=== {operation} done | ok={ok_count} | fail={len(failures)} ===", flush=True)
+    return _apply_result(ok_count, failures)
+
+
 def apply_product_core_plan(
     client: ShopifyClient,
     product_inputs: list[dict[str, Any]],
@@ -4527,54 +3717,16 @@ def apply_product_core_plan(
     tag_delta_rows: list[dict[str, Any]],
     set_batch_size: int,
 ) -> dict[str, Any]:
-    # Defensive filter also protects callers that pass older ID-only plans.
-    ops = [(inp, meta) for inp, meta in zip(product_inputs, product_meta_rows) if len(inp) > 1]
-    size = max(1, int(set_batch_size or 1))
-    total = len(ops)
-    batches = (total + size - 1) // size
-    ok_count = 0
-    failures = []
-    print(f"=== Applying productUpdate === total={total}, batches={batches}, "
-          f"progress_group_size={size} | scalar fields / tags SET/CLEAR", flush=True)
-    for batch_no, (_, batch) in enumerate(_chunk_list(ops, size), 1):
-        batch_ok, before_fail = 0, len(failures)
-        for inp, meta in batch:
-            try:
-                data = gql(client, M_PRODUCT_UPDATE, {"input": inp})
-                payload = data.get("productUpdate")
-                if not isinstance(payload, dict):
-                    raise RuntimeError("Missing productUpdate payload")
-                errors = payload.get("userErrors") or []
-                if errors:
-                    failures.append({
-                        "entity_type": meta.get("entity_type", ""),
-                        "owner_id": meta.get("owner_id", ""),
-                        "field_key": meta.get("field_key", ""),
-                        "error_reason": "product_update_error",
-                        "message": f"sheet_rows={meta.get('sheet_rows')} | errors={errors}",
-                    })
-                else:
-                    batch_ok += 1
-            except Exception as exc:
-                failures.append({
-                    "entity_type": meta.get("entity_type", ""),
-                    "owner_id": meta.get("owner_id", ""),
-                    "field_key": meta.get("field_key", ""),
-                    "error_reason": "product_update_exception",
-                    "message": f"sheet_rows={meta.get('sheet_rows')} | exception={exc}",
-                })
-        ok_count += batch_ok
-        print(f"[productUpdate] group={batch_no}/{batches} | ok={batch_ok} | "
-              f"fail={len(failures) - before_fail}", flush=True)
-    print(f"=== productUpdate done === total={total}, ok={ok_count}, fail={len(failures)}", flush=True)
-
+    # ID-only plans can be present when a product's only change is a tag delta.
+    updates = [(inp, meta) for inp, meta in zip(product_inputs, product_meta_rows, strict=True) if len(inp) > 1]
+    product_result = _apply_owner_updates(
+        client, "productUpdate", "product", {"input": "ProductInput!"},
+        [{"input": inp} for inp, _ in updates], [meta for _, meta in updates],
+        [inp["id"] for inp, _ in updates], set_batch_size,
+    )
     tag_result = apply_product_tag_delta_batches(client, tag_delta_rows, set_batch_size)
-    return {
-        "ok_count": ok_count + tag_result["ok_count"],
-        "fail_count": len(failures) + tag_result["fail_count"],
-        "detail_fail_rows": failures + tag_result["detail_fail_rows"],
-    }
-
+    return _apply_result(product_result["ok_count"] + tag_result["ok_count"],
+                         product_result["detail_fail_rows"] + tag_result["detail_fail_rows"])
 
 
 def apply_collection_core_plan(
@@ -4583,115 +3735,11 @@ def apply_collection_core_plan(
     collection_meta_rows: list[dict[str, Any]],
     set_batch_size: int,
 ) -> dict[str, Any]:
-    """Apply Collection core fields supported by Edit__Core."""
-    total = len(collection_inputs)
-    batch_size = max(1, int(set_batch_size or 1))
-    total_batches = (total + batch_size - 1) // batch_size if total else 0
-
-    print(
-        f"=== Applying collectionUpdate === total={total}, "
-        f"batches={total_batches}, batch_size={batch_size}"
+    return _apply_owner_updates(
+        client, "collectionUpdate", "collection", {"input": "CollectionInput!"},
+        [{"input": inp} for inp in collection_inputs], collection_meta_rows,
+        [inp["id"] for inp in collection_inputs], set_batch_size,
     )
-
-    if total == 0:
-        print("=== collectionUpdate done === total=0, ok=0, fail=0")
-        return {"ok_count": 0, "fail_count": 0, "detail_fail_rows": []}
-
-    ok_count = 0
-    fail_count = 0
-    detail_fail_rows = []
-
-    for batch_no, (start_idx, batch_inputs) in enumerate(
-        _chunk_list(collection_inputs, batch_size),
-        start=1,
-    ):
-        batch_meta = collection_meta_rows[start_idx:start_idx + len(batch_inputs)]
-        batch_ok = 0
-        batch_fail = 0
-
-        for inp, meta in zip(batch_inputs, batch_meta):
-            try:
-                data = gql(client, M_COLLECTION_UPDATE, {"input": inp})
-                resp = data.get("collectionUpdate") or {}
-                errs = resp.get("userErrors") or []
-                collection = resp.get("collection") or {}
-
-                if errs or not collection.get("id"):
-                    batch_fail += 1
-                    first_err = errs[0] if errs else {}
-                    detail_fail_rows.append({
-                        "entity_type": "COLLECTION",
-                        "owner_id": meta.get("owner_id", ""),
-                        "field_key": meta.get("field_key", "core.collection"),
-                        "error_reason": "collection_update_error",
-                        "message": (
-                            f"sheet_rows={meta.get('sheet_rows')} | "
-                            f"msg={first_err.get('message', 'No collection returned')} | "
-                            f"field={first_err.get('field')}"
-                        ),
-                    })
-                else:
-                    batch_ok += 1
-
-            except Exception as e:
-                batch_fail += 1
-                detail_fail_rows.append({
-                    "entity_type": "COLLECTION",
-                    "owner_id": meta.get("owner_id", ""),
-                    "field_key": meta.get("field_key", "core.collection"),
-                    "error_reason": "collection_update_exception",
-                    "message": f"sheet_rows={meta.get('sheet_rows')} | exception={e}",
-                })
-
-        ok_count += batch_ok
-        fail_count += batch_fail
-
-        print(
-            f"Batch {batch_no}/{total_batches}: {len(batch_inputs)} items ... ",
-            end="",
-            flush=True,
-        )
-        if batch_fail == 0:
-            print("OK", flush=True)
-        elif batch_ok == 0:
-            print(f"FAILED (fail={batch_fail})", flush=True)
-        else:
-            print(f"PARTIAL_FAIL (ok={batch_ok}, fail={batch_fail})", flush=True)
-
-    print(
-        f"=== collectionUpdate done === total={total}, "
-        f"ok={ok_count}, fail={fail_count}"
-    )
-    return {
-        "ok_count": ok_count,
-        "fail_count": fail_count,
-        "detail_fail_rows": detail_fail_rows,
-    }
-
-
-def _build_inventory_item_batch_mutation(batch_size: int) -> str:
-    variable_defs = []
-    fields = []
-
-    for i in range(batch_size):
-        variable_defs.append(f"$id{i}: ID!")
-        variable_defs.append(f"$input{i}: InventoryItemInput!")
-        fields.append(
-            f"""
-  item{i}: inventoryItemUpdate(id: $id{i}, input: $input{i}) {{
-    inventoryItem {{
-      id
-      sku
-    }}
-    userErrors {{
-      field
-      message
-    }}
-  }}
-""".rstrip()
-        )
-
-    return "mutation inventoryItemBatch(" + ", ".join(variable_defs) + ") {\n" + "\n".join(fields) + "\n}"
 
 
 def apply_inventory_item_plan(
@@ -4700,94 +3748,93 @@ def apply_inventory_item_plan(
     item_meta_rows: list[dict[str, Any]],
     set_batch_size: int,
 ) -> dict[str, Any]:
-    """Update InventoryItem fields such as SKU and cost, batching aliases per HTTP request.
-
-    Cost is sent as InventoryItemInput.cost. Shopify interprets it in the
-    shop's default currency; no currency field is queried or written.
-    """
-    total = len(item_inputs)
-    batch_size = max(1, min(int(set_batch_size or 1), 25))
-    total_batches = (total + batch_size - 1) // batch_size if total else 0
-
-    print(
-        f"=== Applying inventoryItemUpdate (SKU/Cost) batches === "
-        f"total={total}, batches={total_batches}, batch_size={batch_size}"
+    return _apply_owner_updates(
+        client, "inventoryItemUpdate", "inventoryItem", {"id": "ID!", "input": "InventoryItemInput!"},
+        [{"id": item["inventory_item_id"], "input": item["input"]} for item in item_inputs],
+        item_meta_rows, [item["inventory_item_id"] for item in item_inputs], set_batch_size,
     )
 
-    if total == 0:
-        print("=== inventoryItemUpdate (SKU/Cost) done === total=0, ok=0, fail=0")
-        return {"ok_count": 0, "fail_count": 0, "detail_fail_rows": []}
 
+def _variant_request_batches(
+    inputs: list[dict],
+    meta_rows: list[dict],
+    size: int,
+    input_key: str,
+) -> list[dict[str, list[tuple[dict, dict]]]]:
+    # Keep variants of the same product next to one another so they can share
+    # an alias while filling each HTTP request up to the requested batch size.
+    groups = defaultdict(list)
+    for inp, meta in zip(inputs, meta_rows, strict=True):
+        groups[inp["product_id"]].append((inp[input_key], meta))
+    ordered = [(product_id, item) for product_id, items in groups.items() for item in items]
+    batches = []
+    for _, items in _chunk_list(ordered, size):
+        by_product = defaultdict(list)
+        for product_id, item in items:
+            by_product[product_id].append(item)
+        batches.append(by_product)
+    return batches
+
+
+def _apply_variant_updates(
+    client: ShopifyClient,
+    variant_inputs: list[dict],
+    variant_meta_rows: list[dict],
+    size: int,
+    *,
+    retry_attempts: int = 1,
+    retry_interval: float = 0,
+    progress_every: int = 1,
+) -> dict:
+    # The same request can contain many product-specific mutations. Keep the
+    # total product/variant workload bounded, including products with many variants.
+    size = _write_batch_size(size)
+    pending = [(inp, meta) for inp, meta in zip(variant_inputs, variant_meta_rows, strict=True)]
     ok_count = 0
-    fail_count = 0
-    detail_fail_rows = []
+    failures = []
+    attempts = max(1, int(retry_attempts or 1))
+    for attempt in range(attempts):
+        if not pending:
+            break
+        batches = _variant_request_batches([inp for inp, _ in pending],
+                                          [meta for _, meta in pending], size, "variant_input")
 
-    for batch_no, (start_idx, batch_inputs) in enumerate(_chunk_list(item_inputs, batch_size), start=1):
-        batch_meta = item_meta_rows[start_idx:start_idx + len(batch_inputs)]
-        mutation = _build_inventory_item_batch_mutation(len(batch_inputs))
-        variables = {}
+        retry = []
+        print(f"=== productVariantsBulkUpdate | variants={len(pending)} | HTTP batches={len(batches)} | "
+              f"variants_per_batch={size} | attempt={attempt + 1}/{attempts} ===", flush=True)
+        for number, batch in enumerate(batches, 1):
+            if number in {1, len(batches)} or number % max(1, int(progress_every or 1)) == 0:
+                print(f"[productVariantsBulkUpdate] HTTP batch {number}/{len(batches)} | "
+                      f"products={len(batch)} | variants={sum(map(len, batch.values()))}", flush=True)
+            replies = _alias_batches(
+                client, "productVariantsBulkUpdate",
+                {"productId": "ID!", "variants": "[ProductVariantsBulkInput!]!", "allowPartialUpdates": "Boolean!"},
+                "productVariants { id } userErrors { field message }",
+                [{"productId": product_id, "variants": [inp for inp, _ in items], "allowPartialUpdates": True}
+                 for product_id, items in batch.items()],
+                size,
+            )
+            for (product_id, items), (payload, transport_error) in zip(batch.items(), replies, strict=True):
+                errors = payload.get("userErrors") or []
+                indexed, unassigned = _indexed_errors(errors, "variants", len(items))
+                returned_ids = {item["id"] for item in payload.get("productVariants") or []}
+                for index, (inp, meta) in enumerate(items):
+                    error = transport_error or (_graphql_errors(indexed[index]) if index in indexed else "")
+                    if not error and inp["id"] not in returned_ids:
+                        error = _graphql_errors(unassigned) if unassigned else "Shopify did not confirm the updated variant ID"
+                    if not error:
+                        ok_count += 1
+                    elif attempt + 1 < attempts:
+                        retry.append(({"product_id": product_id, "variant_input": inp}, meta))
+                    else:
+                        failures.append(_failure(meta, "variant_bulk_update_error", f"product_id={product_id} | {error}"))
+        pending = retry
+        if pending and retry_interval:
+            time.sleep(max(0.0, float(retry_interval)))
 
-        for i, item in enumerate(batch_inputs):
-            variables[f"id{i}"] = item["inventory_item_id"]
-            variables[f"input{i}"] = dict(item.get("input") or {})
+    print(f"=== productVariantsBulkUpdate done | ok={ok_count} | fail={len(failures)} ===", flush=True)
+    return _apply_result(ok_count, failures)
 
-        print(f"Batch {batch_no}/{total_batches}: {len(batch_inputs)} items ... ", end="", flush=True)
-
-        try:
-            data = gql(client, mutation, variables)
-            batch_ok = 0
-            batch_fail = 0
-
-            for i, meta in enumerate(batch_meta):
-                payload = data.get(f"item{i}") or {}
-                errs = payload.get("userErrors") or []
-                inventory_item = payload.get("inventoryItem") or {}
-
-                if errs or not inventory_item.get("id"):
-                    batch_fail += 1
-                    first_err = errs[0] if errs else {}
-                    detail_fail_rows.append({
-                        "entity_type": meta.get("entity_type", "VARIANT"),
-                        "owner_id": meta.get("owner_id", ""),
-                        "field_key": meta.get("field_key", "core.inventory_item"),
-                        "error_reason": "inventory_item_update_error",
-                        "message": (
-                            f"sheet_rows={meta.get('sheet_rows')} | "
-                            f"inventory_item_id={meta.get('inventory_item_id')} | "
-                            f"msg={first_err.get('message', 'No inventoryItem returned')} | "
-                            f"field={first_err.get('field')}"
-                        ),
-                    })
-                else:
-                    batch_ok += 1
-
-            ok_count += batch_ok
-            fail_count += batch_fail
-
-            if batch_fail == 0:
-                print("OK", flush=True)
-            elif batch_ok == 0:
-                print(f"FAILED (fail={batch_fail})", flush=True)
-            else:
-                print(f"PARTIAL_FAIL (ok={batch_ok}, fail={batch_fail})", flush=True)
-
-        except Exception as e:
-            fail_count += len(batch_inputs)
-            for meta in batch_meta:
-                detail_fail_rows.append({
-                    "entity_type": meta.get("entity_type", "VARIANT"),
-                    "owner_id": meta.get("owner_id", ""),
-                    "field_key": meta.get("field_key", "core.inventory_item"),
-                    "error_reason": "inventory_item_batch_exception",
-                    "message": (
-                        f"sheet_rows={meta.get('sheet_rows')} | "
-                        f"inventory_item_id={meta.get('inventory_item_id')} | exception={e}"
-                    ),
-                })
-            print(f"FAILED (fail={len(batch_inputs)})", flush=True)
-
-    print(f"=== inventoryItemUpdate (SKU/Cost) done === total={total}, ok={ok_count}, fail={fail_count}")
-    return {"ok_count": ok_count, "fail_count": fail_count, "detail_fail_rows": detail_fail_rows}
 
 def apply_variant_core_plan(
     client: ShopifyClient,
@@ -4795,131 +3842,8 @@ def apply_variant_core_plan(
     variant_meta_rows: list[dict[str, Any]],
     set_batch_size: int,
 ) -> dict[str, Any]:
-    grouped_inputs = defaultdict(list)
-    grouped_meta = defaultdict(list)
+    return _apply_variant_updates(client, variant_inputs, variant_meta_rows, set_batch_size)
 
-    for inp, meta in zip(variant_inputs, variant_meta_rows):
-        product_id = inp["product_id"]
-        grouped_inputs[product_id].append(inp["variant_input"])
-        grouped_meta[product_id].append(meta)
-
-    total = len(variant_inputs)
-    total_batches = sum((len(v) + set_batch_size - 1) // set_batch_size for v in grouped_inputs.values()) if total else 0
-
-    print(f"=== Applying productVariantsBulkUpdate === total={total}, batches={total_batches}, batch_size={set_batch_size}")
-
-    if total == 0:
-        print("=== productVariantsBulkUpdate done === total=0, ok=0, fail=0")
-        return {"ok_count": 0, "fail_count": 0, "detail_fail_rows": []}
-
-    ok_count = 0
-    fail_count = 0
-    detail_fail_rows = []
-    batch_no = 0
-
-    for product_id in grouped_inputs.keys():
-        inputs = grouped_inputs[product_id]
-        metas = grouped_meta[product_id]
-
-        for start_idx, batch_inputs in _chunk_list(inputs, set_batch_size):
-            batch_no += 1
-            batch_meta = metas[start_idx:start_idx + len(batch_inputs)]
-
-            print(f"Batch {batch_no}/{total_batches}: {len(batch_inputs)} items ... ", end="", flush=True)
-
-            try:
-                data = gql(
-                    client,
-                    M_PRODUCT_VARIANTS_BULK_UPDATE,
-                    {
-                        "productId": product_id,
-                        "variants": batch_inputs,
-                        "allowPartialUpdates": True,
-                    },
-                )
-                resp = (data.get("productVariantsBulkUpdate") or {})
-                errs = resp.get("userErrors") or []
-
-                if not errs:
-                    ok_count += len(batch_inputs)
-                    print("OK", flush=True)
-                    continue
-
-                err_map = defaultdict(list)
-                non_indexed = []
-
-                for e in errs:
-                    field = e.get("field") or []
-                    idx = None
-                    if isinstance(field, list):
-                        for i, part in enumerate(field):
-                            if str(part) == "variants" and i + 1 < len(field):
-                                try:
-                                    idx = int(field[i + 1])
-                                    break
-                                except Exception:
-                                    pass
-                    if idx is None:
-                        non_indexed.append(e)
-                    else:
-                        err_map[idx].append(e)
-
-                if not err_map:
-                    fail_count += len(batch_inputs)
-                    for meta in batch_meta:
-                        detail_fail_rows.append({
-                            "entity_type": meta.get("entity_type", ""),
-                            "owner_id": meta.get("owner_id", ""),
-                            "field_key": meta.get("field_key", ""),
-                            "error_reason": "variant_bulk_update_error",
-                            "message": f"sheet_rows={meta.get('sheet_rows')} | product_id={product_id} | user_errors={json.dumps(non_indexed, ensure_ascii=False)[:500]}",
-                        })
-                    print(f"FAILED (fail={len(batch_inputs)})", flush=True)
-                    continue
-
-                batch_fail = 0
-                for idx, item_errs in err_map.items():
-                    if 0 <= idx < len(batch_meta):
-                        meta = batch_meta[idx]
-                        batch_fail += 1
-                        detail_fail_rows.append({
-                            "entity_type": meta.get("entity_type", ""),
-                            "owner_id": meta.get("owner_id", ""),
-                            "field_key": meta.get("field_key", ""),
-                            "error_reason": "variant_bulk_update_error",
-                            "message": f"sheet_rows={meta.get('sheet_rows')} | product_id={product_id} | msg={item_errs[0].get('message', '')} | field={item_errs[0].get('field')}",
-                        })
-
-                batch_ok = len(batch_inputs) - batch_fail
-                ok_count += batch_ok
-                fail_count += batch_fail
-
-                if batch_fail == 0:
-                    print("OK", flush=True)
-                elif batch_ok == 0:
-                    print(f"FAILED (fail={batch_fail})", flush=True)
-                else:
-                    print(f"PARTIAL_FAIL (ok={batch_ok}, fail={batch_fail})", flush=True)
-
-            except Exception as e:
-                fail_count += len(batch_inputs)
-                for meta in batch_meta:
-                    detail_fail_rows.append({
-                        "entity_type": meta.get("entity_type", ""),
-                        "owner_id": meta.get("owner_id", ""),
-                        "field_key": meta.get("field_key", ""),
-                        "error_reason": "variant_bulk_update_exception",
-                        "message": f"sheet_rows={meta.get('sheet_rows')} | product_id={product_id} | exception={e}",
-                    })
-                print(f"FAILED (fail={len(batch_inputs)})", flush=True)
-
-    print(f"=== productVariantsBulkUpdate done === total={total}, ok={ok_count}, fail={fail_count}")
-    return {"ok_count": ok_count, "fail_count": fail_count, "detail_fail_rows": detail_fail_rows}
-
-
-# =========================================================
-# Main entry
-# =========================================================
 
 def run(
     *,
